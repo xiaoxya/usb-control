@@ -1,0 +1,36 @@
+export const schema = `
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+DO $$ BEGIN CREATE TYPE user_role AS ENUM ('admin', 'operator', 'approver'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE policy_state AS ENUM ('enabled', 'disabling', 'disabled', 'enable_failed', 'disable_pending_busy'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE task_kind AS ENUM ('inventory', 'read_file', 'write_file'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE task_state AS ENUM ('draft', 'pending_approval', 'queued', 'running', 'succeeded', 'failed', 'rejected', 'cancelled'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE TABLE IF NOT EXISTS users (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), username text UNIQUE NOT NULL,
+  password_hash text NOT NULL, role user_role NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS clients (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text NOT NULL, api_key_hash text NOT NULL,
+  usb_storage_enabled boolean NOT NULL DEFAULT true, policy_version integer NOT NULL DEFAULT 1,
+  policy_state policy_state NOT NULL DEFAULT 'enabled', last_seen_at timestamptz, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS enrollment_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), token_hash text UNIQUE NOT NULL, expires_at timestamptz NOT NULL,
+  consumed_at timestamptz, created_by uuid REFERENCES users(id), created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS files (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), original_name text NOT NULL, storage_key text UNIQUE NOT NULL,
+  sha256 text NOT NULL, byte_size bigint NOT NULL, uploaded_by uuid REFERENCES users(id), created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), client_id uuid NOT NULL REFERENCES clients(id), volume_serial text NOT NULL,
+  kind task_kind NOT NULL, state task_state NOT NULL, source_path text, destination_path text,
+  file_id uuid REFERENCES files(id), requested_by uuid NOT NULL REFERENCES users(id), approved_by uuid REFERENCES users(id),
+  error_code text, error_message text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS audit_events (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), actor_user_id uuid REFERENCES users(id), client_id uuid REFERENCES clients(id),
+  event_type text NOT NULL, payload jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS tasks_client_state_idx ON tasks(client_id, state);
+CREATE INDEX IF NOT EXISTS audit_created_at_idx ON audit_events(created_at);
+`;
