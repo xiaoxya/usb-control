@@ -6,8 +6,10 @@ DO $$ BEGIN CREATE TYPE task_kind AS ENUM ('inventory', 'read_file', 'write_file
 DO $$ BEGIN CREATE TYPE task_state AS ENUM ('draft', 'pending_approval', 'queued', 'running', 'succeeded', 'failed', 'rejected', 'cancelled'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 CREATE TABLE IF NOT EXISTS users (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), username text UNIQUE NOT NULL,
-  password_hash text NOT NULL, role user_role NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+  password_hash text NOT NULL, role user_role NOT NULL, session_version integer NOT NULL DEFAULT 1,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 1;
 CREATE TABLE IF NOT EXISTS clients (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text NOT NULL, api_key_hash text NOT NULL,
   usb_storage_enabled boolean NOT NULL DEFAULT true, policy_version integer NOT NULL DEFAULT 1,
@@ -16,6 +18,11 @@ CREATE TABLE IF NOT EXISTS clients (
 CREATE TABLE IF NOT EXISTS enrollment_tokens (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), token_hash text UNIQUE NOT NULL, expires_at timestamptz NOT NULL,
   consumed_at timestamptz, created_by uuid REFERENCES users(id), created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS client_uninstall_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), client_id uuid NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+  token_hash text UNIQUE NOT NULL, expires_at timestamptz NOT NULL, consumed_at timestamptz,
+  created_by uuid REFERENCES users(id), created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS files (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), original_name text NOT NULL, storage_key text UNIQUE NOT NULL,
@@ -33,4 +40,5 @@ CREATE TABLE IF NOT EXISTS audit_events (
 );
 CREATE INDEX IF NOT EXISTS tasks_client_state_idx ON tasks(client_id, state);
 CREATE INDEX IF NOT EXISTS audit_created_at_idx ON audit_events(created_at);
+CREATE INDEX IF NOT EXISTS client_uninstall_tokens_lookup_idx ON client_uninstall_tokens(client_id, expires_at);
 `;
