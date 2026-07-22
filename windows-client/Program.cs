@@ -2,8 +2,22 @@ using Microsoft.Extensions.Options;
 using UsbControl.Client;
 
 var builder = Host.CreateApplicationBuilder(args);
-builder.Services.Configure<ClientOptions>(builder.Configuration.GetSection("UsbControl"));
-builder.Services.AddHttpClient<ControlApi>();
+builder.Services
+    .AddOptions<ClientOptions>()
+    .Bind(builder.Configuration.GetSection("UsbControl"))
+    .Validate(options =>
+        Uri.TryCreate(options.ServerUrl, UriKind.Absolute, out var uri)
+        && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps),
+        "UsbControl:ServerUrl must be an absolute HTTP or HTTPS URL.")
+    .Validate(options => Guid.TryParse(options.ClientId, out _),
+        "UsbControl:ClientId must be the UUID returned by client enrollment.")
+    .Validate(options => !string.IsNullOrWhiteSpace(options.ApiKey) && options.ApiKey.Length >= 32,
+        "UsbControl:ApiKey must be the key returned by client enrollment.")
+    .Validate(options => options.PolicyPollSeconds is >= 10 and <= 3600,
+        "UsbControl:PolicyPollSeconds must be between 10 and 3600.")
+    .ValidateOnStart();
+builder.Services.AddHttpClient<ControlApi>(http => http.Timeout = TimeSpan.FromSeconds(30));
+builder.Services.AddSingleton<UsbVolumeDiscovery>();
 builder.Services.AddSingleton<UsbStoragePolicyService>();
 builder.Services.AddHostedService<PolicyWorker>();
 builder.Services.AddWindowsService(options => options.ServiceName = "UsbControlClient");

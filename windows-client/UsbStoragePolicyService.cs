@@ -2,24 +2,25 @@ using Microsoft.Win32;
 
 namespace UsbControl.Client;
 
-public sealed class UsbStoragePolicyService(ILogger<UsbStoragePolicyService> logger)
+public sealed class UsbStoragePolicyService(UsbVolumeDiscovery volumes, ILogger<UsbStoragePolicyService> logger)
 {
     private const string UsbStorKey = @"SYSTEM\CurrentControlSet\Services\USBSTOR";
+    private const int MaximumDetailLength = 1000;
 
-    public async Task<PolicyApplyResult> ApplyAsync(bool enabled, CancellationToken cancellationToken)
+    public PolicyApplyResult Apply(bool enabled)
     {
         try
         {
             if (!enabled)
             {
+                SetUsbStorStartValue(4); // Prevent future USB mass-storage driver starts first.
                 var busy = new List<string>();
-                foreach (var drive in DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Removable && d.IsReady))
+                foreach (var driveName in volumes.GetMountedUsbVolumeNames())
                 {
-                    var eject = VolumeEjector.TrySafelyDismount(drive.Name);
-                    if (!eject.Success) busy.Add($"{drive.Name}: {eject.Error}");
+                    var eject = VolumeEjector.TrySafelyDismount(driveName);
+                    if (!eject.Success) busy.Add($"{driveName}: {eject.Error}");
                 }
-                SetUsbStorStartValue(4); // Disabled: prevents future USB mass-storage driver starts.
-                if (busy.Count > 0) return new PolicyApplyResult("disable_pending_busy", string.Join("; ", busy));
+                if (busy.Count > 0) return new PolicyApplyResult("disable_pending_busy", LimitDetail(string.Join("; ", busy)));
                 return new PolicyApplyResult("disabled", null);
             }
             SetUsbStorStartValue(3); // Manual start: Windows can enumerate USB storage again.
@@ -28,9 +29,12 @@ public sealed class UsbStoragePolicyService(ILogger<UsbStoragePolicyService> log
         catch (Exception exception)
         {
             logger.LogError(exception, "Failed to apply USB storage policy.");
-            return new PolicyApplyResult(enabled ? "enable_failed" : "disable_pending_busy", exception.Message);
+            return new PolicyApplyResult(enabled ? "enable_failed" : "disable_pending_busy", LimitDetail(exception.Message));
         }
     }
+
+    private static string LimitDetail(string detail) =>
+        detail.Length <= MaximumDetailLength ? detail : $"{detail[..(MaximumDetailLength - 3)]}...";
 
     private static void SetUsbStorStartValue(int value)
     {

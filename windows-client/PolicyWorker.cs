@@ -15,9 +15,13 @@ public sealed class PolicyWorker(ControlApi api, UsbStoragePolicyService policy,
                 var remote = await api.GetPolicyAsync(stoppingToken);
                 if (_appliedVersion != remote.Version)
                 {
-                    var result = await policy.ApplyAsync(remote.Enabled, stoppingToken);
+                    var result = policy.Apply(remote.Enabled);
                     await api.ReportPolicyStatusAsync(result.State, result.Detail, stoppingToken);
-                    if (result.State is "enabled" or "disabled") _appliedVersion = remote.Version;
+                    if (result.State is "enabled" or "disabled")
+                    {
+                        _appliedVersion = remote.Version;
+                        logger.LogInformation("Applied USB storage policy version {Version}: {State}.", remote.Version, result.State);
+                    }
                 }
             }
             catch (Exception exception) when (!stoppingToken.IsCancellationRequested)

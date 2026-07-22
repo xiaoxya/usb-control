@@ -1,0 +1,11 @@
+.git
+.env
+.npm-cache
+.deploy-temp
+**/node_modules
+**/dist
+**/bin
+**/obj
+**/artifacts
+**/*.tsbuildinfo
+design-qa.md

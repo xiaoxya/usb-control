@@ -1,13 +1,132 @@
 # USB Control
 
-用于集中管理 Windows 客户端的 USB 大容量存储访问及受控文件传输。
+USB Control 是一套面向 Windows 终端的 USB 大容量存储集中管理系统。管理员可在 Web 管理台注册客户端、下发 USB 存储启停策略、查看策略状态，并通过一次性授权码控制客户端卸载。
+
+## 功能
+
+- Windows 客户端注册及 `appsettings.json` 配置下载；
+- USB 大容量存储启用、禁用与策略状态上报；
+- 客户端在线状态、合规状态和策略版本展示；
+- 基于角色的管理权限（管理员、操作员、审批员）；
+- HttpOnly Cookie 登录，刷新页面自动恢复会话；
+- 修改密码后使其他旧会话立即失效；
+- 与客户端绑定、10 分钟过期且只能使用一次的卸载授权码；
+- 自包含的 win-x64 EXE 安装包，目标电脑无需预装 .NET；
+- PostgreSQL 持久化、Redis 服务和 Docker Compose 部署。
+
+## 系统组成
+
+| 目录 | 技术 | 用途 |
+| --- | --- | --- |
+| `server/` | Fastify、TypeScript、PostgreSQL | 身份认证、客户端与策略 API、审计记录 |
+| `web/` | React、Vite、Nginx | Web 管理台及 API 反向代理 |
+| `windows-client/` | .NET 8 Windows Worker Service | 执行 USBSTOR 策略、上报状态 |
+| `windows-client/installer/` | Inno Setup | 构建 EXE 安装程序和受控卸载程序 |
+
+默认 Docker 网络关系：
+
+```text
+Browser / Windows Client
+          |
+          v
+      Web :8080  --->  Server :3000  ---> PostgreSQL
+                            |
+                            +--------> Redis
+```
+
+Server 的 3000 端口默认只绑定到宿主机 `127.0.0.1`，外部请求统一经过 Web 容器。
 
 ## 快速启动
 
-1. `cp .env.example .env` 并替换所有值。
-2. 运行 `docker compose up --build`。
-3. 访问 `http://localhost:8080`，使用 `admin` 和 `BOOTSTRAP_ADMIN_PASSWORD` 登录。
+要求：Docker Engine 及 Docker Compose v2。
 
-服务端 API 在 `http://localhost:3000`。Windows 客户端源码位于 `windows-client/`，需在装有 .NET 8 SDK 的 Windows 管理员终端中发布并以服务身份安装。
+```bash
+cp .env.example .env
+```
 
-> 首版只面向受信任内网。生产部署必须通过反向代理启用 HTTPS，并使用强随机密钥和受限网络访问策略。
+编辑 `.env`，至少替换以下值：
+
+```dotenv
+POSTGRES_PASSWORD=使用强随机密码
+JWT_SECRET=至少32字符的强随机密钥
+BOOTSTRAP_ADMIN_PASSWORD=至少12字符的初始管理员密码
+CORS_ORIGIN=http://localhost:8080
+COOKIE_SECURE=false
+```
+
+启动：
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+访问 <http://localhost:8080>，使用用户名 `admin` 和首次启动时配置的 `BOOTSTRAP_ADMIN_PASSWORD` 登录。健康检查地址为 <http://localhost:8080/health>。
+
+> `BOOTSTRAP_ADMIN_PASSWORD` 只用于首次创建管理员。管理员已经存在时，修改 `.env` 不会重置当前密码。
+
+## Windows 客户端
+
+1. 以管理员身份登录 Web 管理台。
+2. 在“添加客户端”中填写客户端名称、服务端地址和轮询间隔。
+3. 生成并下载 `appsettings.json`；API Key 只显示一次。
+4. 将配置文件放在 EXE 安装程序旁边，运行安装程序。
+5. 安装完成后刷新管理台，确认客户端在线并且策略状态合规。
+
+安装程序会把客户端安装到 `C:\Program Files\USB Control Client`，以 LocalSystem 创建自动启动的 `UsbControlClient` 服务，并限制配置文件 ACL。
+
+构建 EXE 安装包需要 Windows、.NET 8 SDK 和 Inno Setup：
+
+```powershell
+dotnet publish windows-client/UsbControl.Client.csproj `
+  -c Release -r win-x64 --self-contained true `
+  -p:PublishSingleFile=false `
+  -o windows-client/artifacts/win-x64-self-contained
+
+& "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe" `
+  "windows-client\installer\UsbControl.Client.iss"
+```
+
+输出文件：
+
+```text
+windows-client/artifacts/installer/UsbControl.Client.Setup-1.1.0-win-x64.exe
+```
+
+客户端构建、静默安装和受控卸载的更多说明见 [Windows 客户端文档](windows-client/README.md)。
+
+## 本地开发
+
+要求：Node.js 22、npm 和 .NET 8 SDK。
+
+```bash
+npm install
+npm run dev:server
+npm run dev:web
+```
+
+测试与构建：
+
+```bash
+npm test
+npm run build
+dotnet build windows-client/UsbControl.Client.csproj -c Release
+```
+
+## 安全说明
+
+- Web 会话存放在 `HttpOnly`、`SameSite=Strict` Cookie 中，前端 JavaScript 无法读取 JWT。
+- HTTP 测试环境使用 `COOKIE_SECURE=false`；生产 HTTPS 环境必须设置 `COOKIE_SECURE=true`。
+- `CORS_ORIGIN` 必须是管理台的精确来源地址，多个来源用英文逗号分隔。
+- 配置文件包含客户端 API Key，不应通过聊天、邮件或公共仓库传递。
+- 一次性卸载授权码与客户端绑定、10 分钟过期、验证成功后立即失效。
+- 受控卸载能限制普通用户和标准卸载流程，但无法绝对阻止拥有本机管理员或 SYSTEM 权限的人直接删除服务和文件。
+- 当前安装包未进行 Authenticode 签名，正式分发前建议使用组织代码签名证书签名。
+
+## 部署文档
+
+生产部署、HTTPS、备份恢复、升级和故障排查见 [DEPLOYMENT.md](DEPLOYMENT.md)。
+
+## 许可证
+
+当前仓库尚未声明开源许可证。对外分发或开放贡献前，请先添加合适的 `LICENSE` 文件。
