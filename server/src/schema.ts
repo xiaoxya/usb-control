@@ -2,7 +2,9 @@ export const schema = `
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 DO $$ BEGIN CREATE TYPE user_role AS ENUM ('admin', 'operator', 'approver'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE policy_state AS ENUM ('enabled', 'disabling', 'disabled', 'enable_failed', 'disable_pending_busy'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-DO $$ BEGIN CREATE TYPE task_kind AS ENUM ('inventory', 'read_file', 'write_file'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE task_kind AS ENUM ('inventory', 'read_file', 'write_file', 'usb_copy'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+ALTER TYPE task_kind ADD VALUE IF NOT EXISTS 'usb_copy';
+ALTER TYPE task_kind ADD VALUE IF NOT EXISTS 'usb_write_access';
 DO $$ BEGIN CREATE TYPE task_state AS ENUM ('draft', 'pending_approval', 'queued', 'running', 'succeeded', 'failed', 'rejected', 'cancelled'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 CREATE TABLE IF NOT EXISTS users (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), username text UNIQUE NOT NULL,
@@ -12,9 +14,13 @@ CREATE TABLE IF NOT EXISTS users (
 ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 1;
 CREATE TABLE IF NOT EXISTS clients (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text NOT NULL, api_key_hash text NOT NULL,
-  usb_storage_enabled boolean NOT NULL DEFAULT true, policy_version integer NOT NULL DEFAULT 1,
+  request_token_hash text UNIQUE,
+  usb_storage_enabled boolean NOT NULL DEFAULT true, usb_write_protected boolean NOT NULL DEFAULT false, policy_version integer NOT NULL DEFAULT 1,
   policy_state policy_state NOT NULL DEFAULT 'enabled', last_seen_at timestamptz, created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS request_token_hash text;
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS usb_write_protected boolean NOT NULL DEFAULT false;
+CREATE UNIQUE INDEX IF NOT EXISTS clients_request_token_hash_idx ON clients(request_token_hash) WHERE request_token_hash IS NOT NULL;
 CREATE TABLE IF NOT EXISTS enrollment_tokens (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), token_hash text UNIQUE NOT NULL, expires_at timestamptz NOT NULL,
   consumed_at timestamptz, created_by uuid REFERENCES users(id), created_at timestamptz NOT NULL DEFAULT now()

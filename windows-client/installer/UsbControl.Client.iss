@@ -1,5 +1,5 @@
 #define AppName "USB Control Client"
-#define AppVersion "1.1.0"
+#define AppVersion "1.4.4"
 #define ServiceName "UsbControlClient"
 #define PublishDir "..\artifacts\win-x64-self-contained"
 
@@ -23,7 +23,7 @@ UninstallDisplayIcon={app}\UsbControl.Client.exe
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
-VersionInfoVersion=1.1.0.0
+VersionInfoVersion=1.4.4.0
 VersionInfoCompany=USB Control
 VersionInfoDescription=USB Control Client Installer
 VersionInfoProductName={#AppName}
@@ -37,9 +37,13 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Excludes: "appsettings.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{code:GetSelectedConfigPath}"; DestDir: "{app}"; DestName: "appsettings.json"; Flags: external ignoreversion; Check: HasSelectedConfig
 
+[Registry]
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "UsbControlTray"; ValueData: """{app}\UsbControl.Client.exe"" --tray"; Flags: uninsdeletevalue
+
 [Code]
 var
   ConfigPage: TInputFileWizardPage;
+  UninstallServerUrl, UninstallClientId, UninstallApiKey, UninstallToken: String;
 
 function ServiceExecutablePath: String;
 begin
@@ -49,6 +53,11 @@ end;
 function ExistingConfigPath: String;
 begin
   Result := ExpandConstant('{app}\appsettings.json');
+end;
+
+function ExistingTrayConfigPath: String;
+begin
+  Result := ExpandConstant('{commonappdata}\USB Control Client\tray-settings.json');
 end;
 
 function GetSelectedConfigPath(Param: String): String;
@@ -80,7 +89,8 @@ begin
   end;
   if (Pos('"ServerUrl"', Content) = 0) or
      (Pos('"ClientId"', Content) = 0) or
-     (Pos('"ApiKey"', Content) = 0) then
+     (Pos('"ApiKey"', Content) = 0) or
+     (Pos('"RequestToken"', Content) = 0) then
   begin
     ErrorText := '配置文件缺少 ServerUrl、ClientId 或 ApiKey。';
     Exit;
@@ -142,6 +152,18 @@ begin
   RequireExec(ExpandConstant('{sys}\icacls.exe'), Parameters,
     '无法保护客户端配置文件权限');
 end;
+
+procedure ProtectTrayConfiguration;
+var
+  Parameters: String;
+begin
+  Parameters := '"' + ExistingTrayConfigPath + '" /inheritance:r ' +
+    '/grant:r *S-1-5-18:(F) *S-1-5-32-544:(F) *S-1-5-32-545:(RX)';
+  RequireExec(ExpandConstant('{sys}\icacls.exe'), Parameters,
+    'Unable to protect tray configuration permissions');
+end;
+
+procedure WriteTrayConfiguration; forward;
 
 procedure InstallOrUpdateService;
 var
@@ -208,7 +230,9 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    WriteTrayConfiguration;
     ProtectConfiguration;
+    ProtectTrayConfiguration;
     InstallOrUpdateService;
   end;
 end;
@@ -235,6 +259,26 @@ begin
   if EndQuotePosition = 0 then
     Exit;
   Result := Copy(Tail, 1, EndQuotePosition - 1);
+end;
+
+procedure WriteTrayConfiguration;
+var
+  RawContent: AnsiString;
+  Content, ServerUrl, ClientId, RequestToken, TrayConfiguration: String;
+begin
+  if not LoadStringFromFile(ExistingConfigPath, RawContent) then
+    RaiseException('Unable to read client configuration for tray setup');
+  Content := RawContent;
+  ServerUrl := JsonStringValue(Content, 'ServerUrl');
+  ClientId := JsonStringValue(Content, 'ClientId');
+  RequestToken := JsonStringValue(Content, 'RequestToken');
+  if (ServerUrl = '') or (ClientId = '') or (RequestToken = '') then
+    RaiseException('appsettings.json is missing ServerUrl, ClientId, or RequestToken');
+  ForceDirectories(ExtractFileDir(ExistingTrayConfigPath));
+  TrayConfiguration := '{"ServerUrl":"' + ServerUrl + '","ClientId":"' + ClientId +
+    '","RequestToken":"' + RequestToken + '"}';
+  if not SaveStringToFile(ExistingTrayConfigPath, TrayConfiguration, False) then
+    RaiseException('Unable to write tray configuration');
 end;
 
 function CommandLineUninstallToken: String;
@@ -367,11 +411,41 @@ begin
     Http.Send(Payload);
     StatusCode := Http.Status;
     Result := StatusCode = 200;
-    if not Result then
+    if Result then
+    begin
+      UninstallServerUrl := ServerUrl;
+      UninstallClientId := ClientId;
+      UninstallApiKey := ApiKey;
+      UninstallToken := Token;
+    end
+    else
       Log('Uninstall authorization was rejected with HTTP status ' + IntToStr(StatusCode));
   except
     ErrorText := '无法连接管理服务器，卸载已取消。请检查网络连接后重试。';
     Log('Uninstall authorization request failed: ' + GetExceptionMessage);
+  end;
+end;
+
+procedure ReportUninstallCompletion;
+var
+  Http: Variant;
+  Payload: String;
+begin
+  if (UninstallServerUrl = '') or (UninstallClientId = '') or
+     (UninstallApiKey = '') or (UninstallToken = '') then
+    Exit;
+  Payload := '{"clientId":"' + UninstallClientId + '","apiKey":"' + UninstallApiKey +
+    '","token":"' + UninstallToken + '"}';
+  try
+    Http := CreateOleObject('WinHttp.WinHttpRequest.5.1');
+    Http.SetTimeouts(5000, 5000, 5000, 10000);
+    Http.Open('POST', UninstallServerUrl + '/api/client/uninstall/complete', False);
+    Http.SetRequestHeader('Content-Type', 'application/json');
+    Http.Send(Payload);
+    if Http.Status <> 200 then
+      Log('Unable to remove client registration after uninstall. HTTP status: ' + IntToStr(Http.Status));
+  except
+    Log('Unable to notify server that client uninstall completed: ' + GetExceptionMessage);
   end;
 end;
 
@@ -408,4 +482,6 @@ begin
     Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE,
       ewWaitUntilTerminated, ResultCode);
   end;
+  if CurUninstallStep = usPostUninstall then
+    ReportUninstallCompletion;
 end;

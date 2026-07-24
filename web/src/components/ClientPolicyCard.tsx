@@ -1,9 +1,10 @@
 import {
-  CaretDown,
   CheckCircle,
   Desktop,
+  DownloadSimple,
   Hourglass,
   ShieldWarning,
+  Trash,
   WarningCircle,
   WifiSlash,
 } from "@phosphor-icons/react";
@@ -12,6 +13,7 @@ export interface ManagedClient {
   id: string;
   name: string;
   usbStorageEnabled: boolean;
+  usbWriteProtected: boolean;
   policyState: string;
   policyVersion?: number;
   lastSeenAt?: string | null;
@@ -20,7 +22,10 @@ export interface ManagedClient {
 interface ClientPolicyCardProps {
   client: ManagedClient;
   onChange: (id: string, enabled: boolean) => void;
+  onChangeWriteProtection: (id: string, enabled: boolean) => void;
   onAuthorizeUninstall?: (client: ManagedClient) => void;
+  onRegenerateConfiguration?: (client: ManagedClient) => void;
+  onDelete?: (client: ManagedClient) => void;
   pending?: boolean;
   uninstallPending?: boolean;
 }
@@ -62,7 +67,7 @@ function PolicyStatus({ client }: { client: ManagedClient }) {
   return <span className="status-pill healthy"><CheckCircle weight="fill" />合规</span>;
 }
 
-export function ClientPolicyCard({ client, onChange, onAuthorizeUninstall, pending = false, uninstallPending = false }: ClientPolicyCardProps) {
+export function ClientPolicyCard({ client, onChange, onChangeWriteProtection, onAuthorizeUninstall, onRegenerateConfiguration, onDelete, pending = false, uninstallPending = false }: ClientPolicyCardProps) {
   const enabled = client.usbStorageEnabled;
   const health = getClientHealth(client);
   return <article className="client-row" role="row">
@@ -71,36 +76,39 @@ export function ClientPolicyCard({ client, onChange, onAuthorizeUninstall, pendi
       <div><strong>{client.name}</strong><small>策略版本 {client.policyVersion ?? 1}</small></div>
     </div>
     <div className="usb-control" role="cell">
-      <button
-        type="button"
-        className={`policy-switch ${health === "warning" ? "warning" : ""}`}
-        role="switch"
-        aria-checked={enabled}
-        aria-label={`${client.name} USB 存储${enabled ? "已启用" : "已禁用"}`}
-        disabled={pending}
-        onClick={() => onChange(client.id, !enabled)}
-      ><span /></button>
-      <span>{enabled ? "开" : "关"}</span>
+      <div className="usb-control-line"><span>存储</span><button
+          type="button"
+          className={`policy-switch ${health === "warning" ? "warning" : ""}`}
+          role="switch"
+          aria-checked={enabled}
+          aria-label={`${client.name} USB 存储${enabled ? "已启用" : "已禁用"}`}
+          disabled={pending}
+          onClick={() => onChange(client.id, !enabled)}
+        ><span /></button><span>{enabled ? "开" : "关"}</span></div>
+      <div className="usb-control-line"><span>只读</span><button
+          type="button"
+          className="policy-switch"
+          role="switch"
+          aria-checked={client.usbWriteProtected}
+          aria-label={`${client.name} USB 只读控制${client.usbWriteProtected ? "已启用" : "已禁用"}`}
+          disabled={pending || !enabled}
+          onClick={() => onChangeWriteProtection(client.id, !client.usbWriteProtected)}
+        ><span /></button><span>{client.usbWriteProtected ? "开" : "关"}</span></div>
       <span className="sr-only">{enabled ? "USB 存储已启用" : "USB 存储已禁用"}</span>
     </div>
     <div role="cell"><PolicyStatus client={client} /></div>
     <div className={`last-seen ${health === "warning" || health === "offline" ? "at-risk" : ""}`} role="cell">{formatLastSeen(client.lastSeenAt)}</div>
     <div className="row-actions" role="cell">
+      {onRegenerateConfiguration && <button type="button" className="secondary-button action-button reconfigure-action" aria-label={`重新生成 ${client.name} 的客户端配置`} title="重新生成完整客户端配置并使旧配置失效" onClick={() => onRegenerateConfiguration(client)}><DownloadSimple />重配</button>}
       {onAuthorizeUninstall && <button
         type="button"
-        className="secondary-button uninstall-action"
+        className="secondary-button action-button uninstall-action"
         disabled={uninstallPending}
         aria-label={`生成 ${client.name} 的卸载授权码`}
         title="生成一次性卸载授权码"
         onClick={() => onAuthorizeUninstall(client)}
-      ><ShieldWarning />{uninstallPending ? "生成中…" : "卸载授权"}</button>}
-      <button
-        type="button"
-        className="secondary-button policy-action"
-        disabled={pending}
-        aria-label={enabled ? "禁用 USB 存储" : "启用 USB 存储"}
-        onClick={() => onChange(client.id, !enabled)}
-      >{pending ? "更新中…" : "策略设置"}<CaretDown /></button>
+      ><ShieldWarning />{uninstallPending ? "生成中…" : "卸载"}</button>}
+      {!client.lastSeenAt && onDelete && <button type="button" className="secondary-button action-button delete-client-action" aria-label={`删除 ${client.name}`} title="仅从未联机客户端可删除" onClick={() => onDelete(client)}><Trash /></button>}
     </div>
   </article>;
 }

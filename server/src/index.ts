@@ -5,6 +5,8 @@ import websocket from "@fastify/websocket";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { Pool } from "pg";
 import { z } from "zod";
+import { policyStatusSchema } from "./client-policy.js";
+import { copyRequestSchema } from "./copy-request.js";
 import { schema } from "./schema.js";
 import { digest, hashSecret, newToken, verifySecret } from "./security.js";
 import { SessionTokens, type Role, type User } from "./session.js";
@@ -118,18 +120,77 @@ app.post("/api/auth/change-password", { preHandler: authenticate }, async (reque
 });
 
 app.get("/api/clients", { preHandler: requireRoles("admin", "operator", "approver") }, async () => {
-  const { rows } = await pool.query("SELECT id, name, usb_storage_enabled AS \"usbStorageEnabled\", policy_version AS \"policyVersion\", policy_state AS \"policyState\", last_seen_at AS \"lastSeenAt\" FROM clients ORDER BY name");
+  const { rows } = await pool.query("SELECT id, name, usb_storage_enabled AS \"usbStorageEnabled\", usb_write_protected AS \"usbWriteProtected\", policy_version AS \"policyVersion\", policy_state AS \"policyState\", last_seen_at AS \"lastSeenAt\" FROM clients ORDER BY name");
   return rows;
+});
+app.get("/api/audit-events", { preHandler: requireRoles("admin", "operator", "approver") }, async (request) => {
+  const query = z.object({
+    page: z.coerce.number().int().min(1).default(1),
+    category: z.enum(["all", "policy", "copy", "device", "write"]).default("all"),
+    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  }).superRefine((value, context) => {
+    if (value.from && value.to && value.from > value.to) {
+      context.addIssue({ code: "custom", message: "from must not be after to" });
+    }
+  }).parse(request.query);
+  const categoryEvents = {
+    policy: ["usb_policy_requested", "usb_policy_applied", "usb_write_protection_requested"],
+    copy: ["usb_copy_requested", "usb_copy_approved", "usb_copy_rejected", "usb_copy_completed", "usb_write_access_requested", "usb_write_access_approved", "usb_write_access_rejected", "usb_write_access_granted"],
+    device: ["usb_device_inserted", "usb_device_removed"],
+    write: ["usb_file_written"],
+  } as const;
+  const parameters: Array<string | number | string[]> = [];
+  const conditions = [
+    `audit.event_type IN (
+      'usb_policy_requested', 'usb_policy_applied', 'usb_write_protection_requested', 'usb_copy_requested',
+      'usb_copy_approved', 'usb_copy_rejected', 'usb_copy_completed', 'usb_write_access_requested',
+      'usb_write_access_approved', 'usb_write_access_rejected', 'usb_write_access_granted',
+      'usb_device_inserted', 'usb_device_removed', 'usb_file_written'
+    )`,
+  ];
+  if (query.category !== "all") {
+    parameters.push([...categoryEvents[query.category]]);
+    conditions.push(`audit.event_type = ANY($${parameters.length}::text[])`);
+  }
+  if (query.from) {
+    parameters.push(query.from);
+    conditions.push(`audit.created_at >= $${parameters.length}::date`);
+  }
+  if (query.to) {
+    parameters.push(query.to);
+    conditions.push(`audit.created_at < ($${parameters.length}::date + interval '1 day')`);
+  }
+  const countResult = await pool.query<{ total: string }>(
+    `SELECT count(*)::text AS total FROM audit_events AS audit WHERE ${conditions.join(" AND ")}`,
+    parameters,
+  );
+  const pageSize = 30;
+  parameters.push(pageSize, (query.page - 1) * pageSize);
+  const { rows } = await pool.query(
+    `SELECT audit.id, audit.event_type AS "eventType", audit.payload,
+            audit.created_at AS "createdAt", audit.client_id AS "clientId",
+            clients.name AS "clientName", users.username AS "actorUsername"
+       FROM audit_events AS audit
+       LEFT JOIN clients ON clients.id=audit.client_id
+       LEFT JOIN users ON users.id=audit.actor_user_id
+     WHERE ${conditions.join(" AND ")}
+      ORDER BY audit.created_at DESC
+      LIMIT $${parameters.length - 1} OFFSET $${parameters.length}`,
+    parameters,
+  );
+  return { items: rows, total: Number(countResult.rows[0].total), page: query.page, pageSize };
 });
 app.post("/api/clients/register", { preHandler: requireRoles("admin") }, async (request, reply) => {
   const body = z.object({ name: z.string().trim().min(1).max(100) }).parse(request.body);
   const apiKey = newToken();
+  const requestToken = newToken();
   const connection = await pool.connect();
   try {
     await connection.query("BEGIN");
     const { rows } = await connection.query<{ id: string; name: string }>(
-      "INSERT INTO clients(name,api_key_hash) VALUES($1,$2) RETURNING id,name",
-      [body.name, digest(apiKey)],
+      "INSERT INTO clients(name,api_key_hash,request_token_hash) VALUES($1,$2,$3) RETURNING id,name",
+      [body.name, digest(apiKey), digest(requestToken)],
     );
     const client = rows[0];
     await connection.query(
@@ -137,7 +198,7 @@ app.post("/api/clients/register", { preHandler: requireRoles("admin") }, async (
       [request.user.id, client.id, "client_registered_by_admin", JSON.stringify({ name: client.name })],
     );
     await connection.query("COMMIT");
-    return reply.code(201).send({ clientId: client.id, name: client.name, apiKey });
+    return reply.code(201).send({ clientId: client.id, name: client.name, apiKey, requestToken });
   } catch (error) {
     await connection.query("ROLLBACK");
     throw error;
@@ -154,6 +215,19 @@ app.post("/api/clients/:id/policy", { preHandler: requireRoles("admin") }, async
   await audit("usb_policy_requested", { actorUserId: request.user.id, clientId: client.id, payload: body });
   await sendClient(client.id, { type: "usb_policy", enabled: client.usbStorageEnabled, version: client.policyVersion });
   return client;
+});
+app.post("/api/clients/:id/write-protection", { preHandler: requireRoles("admin") }, async (request) => {
+  const body = z.object({ usbWriteProtected: z.boolean() }).parse(request.body);
+  const params = z.object({ id: z.string().uuid() }).parse(request.params);
+  const { rows } = await pool.query<{ id: string; usb_write_protected: boolean; policy_version: number }>(
+    "UPDATE clients SET usb_write_protected=$1,policy_version=policy_version+1,policy_state='disabling' WHERE id=$2 RETURNING id,usb_write_protected,policy_version",
+    [body.usbWriteProtected, params.id],
+  );
+  const client = rows[0];
+  if (!client) throw httpError(404, "Client not found");
+  await audit("usb_write_protection_requested", { actorUserId: request.user.id, clientId: client.id, payload: body });
+  await sendClient(client.id, { type: "usb_policy", writeProtected: client.usb_write_protected, version: client.policy_version });
+  return { id: client.id, usbWriteProtected: client.usb_write_protected, policyVersion: client.policy_version };
 });
 app.post("/api/clients/:id/uninstall-token", { preHandler: requireRoles("admin") }, async (request) => {
   const params = z.object({ id: z.string().uuid() }).parse(request.params);
@@ -184,6 +258,43 @@ app.post("/api/clients/:id/uninstall-token", { preHandler: requireRoles("admin")
     connection.release();
   }
 });
+app.post("/api/clients/:id/regenerate-configuration", { preHandler: requireRoles("admin") }, async (request) => {
+  const params = z.object({ id: z.string().uuid() }).parse(request.params);
+  const apiKey = newToken();
+  const requestToken = newToken();
+  const { rows } = await pool.query<{ id: string; name: string }>(
+    "UPDATE clients SET api_key_hash=$1,request_token_hash=$2 WHERE id=$3 RETURNING id,name",
+    [digest(apiKey), digest(requestToken), params.id],
+  );
+  if (!rows[0]) throw httpError(404, "Client not found");
+  await audit("client_configuration_regenerated", { actorUserId: request.user.id, clientId: params.id });
+  return { clientId: rows[0].id, name: rows[0].name, apiKey, requestToken };
+});
+app.delete("/api/clients/:id", { preHandler: requireRoles("admin") }, async (request) => {
+  const params = z.object({ id: z.string().uuid() }).parse(request.params);
+  const connection = await pool.connect();
+  let client: { id: string; name: string } | undefined;
+  try {
+    await connection.query("BEGIN");
+    const selected = await connection.query<{ id: string; name: string }>(
+      "SELECT id,name FROM clients WHERE id=$1 AND last_seen_at IS NULL FOR UPDATE",
+      [params.id],
+    );
+    client = selected.rows[0];
+    if (!client) throw httpError(409, "Only clients that have never connected can be deleted");
+    await connection.query("DELETE FROM audit_events WHERE client_id=$1", [client.id]);
+    await connection.query("DELETE FROM tasks WHERE client_id=$1", [client.id]);
+    await connection.query("DELETE FROM clients WHERE id=$1", [client.id]);
+    await connection.query("COMMIT");
+  } catch (error) {
+    await connection.query("ROLLBACK");
+    throw error;
+  } finally {
+    connection.release();
+  }
+  await audit("client_deleted_before_first_connection", { actorUserId: request.user.id, payload: { clientId: client.id, name: client.name } });
+  return { ok: true };
+});
 app.post("/api/enrollment-tokens", { preHandler: requireRoles("admin") }, async (request) => {
   const body = z.object({ expiresInMinutes: z.number().int().min(5).max(1440).default(60) }).parse(request.body);
   const token = newToken();
@@ -196,9 +307,52 @@ app.post("/api/clients/enroll", async (request) => {
   const tokenResult = await pool.query<{ id: string }>("UPDATE enrollment_tokens SET consumed_at=now() WHERE token_hash=$1 AND consumed_at IS NULL AND expires_at>now() RETURNING id", [digest(body.token)]);
   if (!tokenResult.rows[0]) throw httpError(401, "Invalid or expired enrollment token");
   const apiKey = newToken();
-  const { rows } = await pool.query<{ id: string }>("INSERT INTO clients(name,api_key_hash) VALUES($1,$2) RETURNING id", [body.name, digest(apiKey)]);
+  const requestToken = newToken();
+  const { rows } = await pool.query<{ id: string }>("INSERT INTO clients(name,api_key_hash,request_token_hash) VALUES($1,$2,$3) RETURNING id", [body.name, digest(apiKey), digest(requestToken)]);
   await audit("client_enrolled", { clientId: rows[0].id, payload: { name: body.name } });
-  return { clientId: rows[0].id, apiKey };
+  return { clientId: rows[0].id, apiKey, requestToken };
+});
+
+app.post("/api/client/copy-requests", async (request, reply) => {
+  const body = copyRequestSchema.parse(request.body);
+  const client = await pool.query<{ id: string }>(
+    "SELECT id FROM clients WHERE id=$1 AND request_token_hash=$2",
+    [body.clientId, digest(body.requestToken)],
+  );
+  if (!client.rows[0]) throw httpError(401, "Invalid client copy-request credential");
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO tasks(client_id,volume_serial,kind,state,source_path,destination_path,requested_by)
+     VALUES($1,$2,'usb_copy','pending_approval',$3,$4,(SELECT id FROM users WHERE username='admin' ORDER BY created_at LIMIT 1))
+     RETURNING id`,
+    [body.clientId, body.volumeRoot, body.sourcePath, body.destinationPath],
+  );
+  await audit("usb_copy_requested", {
+    clientId: body.clientId,
+    payload: { taskId: rows[0].id, sourcePath: body.sourcePath, destinationPath: body.destinationPath },
+  });
+  return reply.code(201).send({ id: rows[0].id, state: "pending_approval" });
+});
+
+app.post("/api/client/write-requests", async (request, reply) => {
+  const body = z.object({ clientId: z.string().uuid(), requestToken: z.string().min(20) }).parse(request.body);
+  const client = await pool.query<{ id: string; name: string }>(
+    "SELECT id,name FROM clients WHERE id=$1 AND request_token_hash=$2 AND usb_storage_enabled=true AND usb_write_protected=true",
+    [body.clientId, digest(body.requestToken)],
+  );
+  if (!client.rows[0]) throw httpError(409, "USB write approval is unavailable because read-only control is not enabled");
+  const outstanding = await pool.query(
+    "SELECT id FROM tasks WHERE client_id=$1 AND kind='usb_write_access' AND state IN ('pending_approval','queued','running')",
+    [body.clientId],
+  );
+  if (outstanding.rows[0]) throw httpError(409, "A USB write approval request is already pending");
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO tasks(client_id,volume_serial,kind,state,requested_by)
+     VALUES($1,'usb-write-access','usb_write_access','pending_approval',(SELECT id FROM users WHERE username='admin' ORDER BY created_at LIMIT 1))
+     RETURNING id`,
+    [body.clientId],
+  );
+  await audit("usb_write_access_requested", { clientId: body.clientId, payload: { taskId: rows[0].id } });
+  return reply.code(201).send({ id: rows[0].id, state: "pending_approval" });
 });
 
 app.post("/api/tasks", { preHandler: requireRoles("admin", "operator") }, async (request) => {
@@ -212,13 +366,38 @@ app.post("/api/tasks", { preHandler: requireRoles("admin", "operator") }, async 
   if (state === "queued") await sendClient(body.clientId, { type: "task_available" });
   return { id: rows[0].id, state };
 });
-app.post("/api/tasks/:id/approve", { preHandler: requireRoles("approver") }, async (request) => {
+app.get("/api/tasks/pending-copy-approvals", { preHandler: requireRoles("admin", "approver") }, async () => {
+  const { rows } = await pool.query(
+    `SELECT tasks.id, tasks.client_id AS "clientId", clients.name AS "clientName",
+            tasks.kind, tasks.source_path AS "sourcePath", tasks.destination_path AS "destinationPath",
+            tasks.created_at AS "createdAt"
+       FROM tasks
+       JOIN clients ON clients.id=tasks.client_id
+      WHERE tasks.kind IN ('usb_copy','usb_write_access') AND tasks.state='pending_approval'
+      ORDER BY tasks.created_at ASC`,
+  );
+  return rows;
+});
+
+app.post("/api/tasks/:id/approve", { preHandler: requireRoles("admin", "approver") }, async (request) => {
   const params = z.object({ id: z.string().uuid() }).parse(request.params);
-  const { rows } = await pool.query<{ client_id: string }>("UPDATE tasks SET state='queued',approved_by=$1,updated_at=now() WHERE id=$2 AND state='pending_approval' RETURNING client_id", [request.user.id, params.id]);
+  const { rows } = await pool.query<{ client_id: string; kind: string }>("UPDATE tasks SET state='queued',approved_by=$1,updated_at=now() WHERE id=$2 AND state='pending_approval' RETURNING client_id,kind", [request.user.id, params.id]);
   if (!rows[0]) throw httpError(409, "Task is not awaiting approval");
-  await audit("task_approved", { actorUserId: request.user.id, clientId: rows[0].client_id, payload: { taskId: params.id } });
+  await audit(rows[0].kind === "usb_copy" ? "usb_copy_approved" : rows[0].kind === "usb_write_access" ? "usb_write_access_approved" : "task_approved", { actorUserId: request.user.id, clientId: rows[0].client_id, payload: { taskId: params.id } });
   await sendClient(rows[0].client_id, { type: "task_available" });
   return { state: "queued" };
+});
+
+app.post("/api/tasks/:id/reject", { preHandler: requireRoles("admin", "approver") }, async (request) => {
+  const params = z.object({ id: z.string().uuid() }).parse(request.params);
+  const body = z.object({ reason: z.string().trim().max(1000).optional() }).parse(request.body);
+  const { rows } = await pool.query<{ client_id: string; kind: string }>(
+    "UPDATE tasks SET state='rejected',approved_by=$1,error_message=$2,updated_at=now() WHERE id=$3 AND state='pending_approval' AND kind IN ('usb_copy','usb_write_access') RETURNING client_id,kind",
+    [request.user.id, body.reason ?? null, params.id],
+  );
+  if (!rows[0]) throw httpError(409, "Task is not awaiting approval");
+  await audit(rows[0].kind === "usb_write_access" ? "usb_write_access_rejected" : "usb_copy_rejected", { actorUserId: request.user.id, clientId: rows[0].client_id, payload: { taskId: params.id, reason: body.reason } });
+  return { state: "rejected" };
 });
 
 app.get("/api/client/tasks", async (request) => {
@@ -228,21 +407,83 @@ app.get("/api/client/tasks", async (request) => {
   const authenticated = await pool.query("SELECT id,usb_storage_enabled FROM clients WHERE id=$1 AND api_key_hash=$2", [clientId, digest(apiKey)]);
   if (!authenticated.rows[0]) throw httpError(401);
   if (!authenticated.rows[0].usb_storage_enabled) return [];
-  const tasks = await pool.query("UPDATE tasks SET state='running',updated_at=now() WHERE id IN (SELECT id FROM tasks WHERE client_id=$1 AND state='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED) RETURNING *", [clientId]);
+  const tasks = await pool.query(`UPDATE tasks SET state='running',updated_at=now()
+    WHERE id IN (SELECT id FROM tasks WHERE client_id=$1 AND kind IN ('usb_copy','usb_write_access') AND state='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED)
+    RETURNING id,kind,volume_serial AS "volumeRoot",source_path AS "sourcePath",destination_path AS "destinationPath"`, [clientId]);
   return tasks.rows;
+});
+
+app.post("/api/client/tasks/:id/complete", async (request) => {
+  const apiKey = request.headers["x-client-key"];
+  const clientId = request.headers["x-client-id"];
+  const params = z.object({ id: z.string().uuid() }).parse(request.params);
+  const body = z.object({ state: z.enum(["succeeded", "failed"]), errorMessage: z.string().max(1000).nullish() }).parse(request.body);
+  if (typeof apiKey !== "string" || typeof clientId !== "string") throw httpError(401);
+  const { rows } = await pool.query<{ id: string; kind: string }>(
+    `UPDATE tasks SET state=$1,error_message=$2,updated_at=now()
+      WHERE id=$3 AND client_id=$4 AND kind IN ('usb_copy','usb_write_access') AND state='running'
+        AND EXISTS (SELECT 1 FROM clients WHERE id=$4 AND api_key_hash=$5)
+      RETURNING id,kind`,
+    [body.state, body.errorMessage ?? null, params.id, clientId, digest(apiKey)],
+  );
+  if (!rows[0]) throw httpError(409, "Task is not running or client is unauthorized");
+  await audit(rows[0].kind === "usb_write_access" ? "usb_write_access_granted" : "usb_copy_completed", { clientId, payload: { taskId: params.id, state: body.state, detail: body.errorMessage ?? undefined } });
+  return { ok: true };
 });
 
 app.get("/api/client/policy", async (request) => {
   const apiKey = request.headers["x-client-key"]; const clientId = request.headers["x-client-id"];
-  const { rows } = await pool.query("SELECT usb_storage_enabled AS \"enabled\",policy_version AS version,policy_state AS state FROM clients WHERE id=$1 AND api_key_hash=$2", [clientId, typeof apiKey === "string" ? digest(apiKey) : ""]);
+  const { rows } = await pool.query("SELECT usb_storage_enabled AS \"enabled\",usb_write_protected AS \"writeProtected\",policy_version AS version,policy_state AS state FROM clients WHERE id=$1 AND api_key_hash=$2", [clientId, typeof apiKey === "string" ? digest(apiKey) : ""]);
   if (!rows[0]) throw httpError(401);
   return rows[0];
 });
 app.post("/api/client/policy/status", async (request) => {
-  const body = z.object({ clientId: z.string().uuid(), apiKey: z.string(), state: z.enum(["enabled", "disabled", "enable_failed", "disable_pending_busy"]), detail: z.string().max(1000).optional() }).parse(request.body);
+  const parsed = policyStatusSchema.safeParse(request.body);
+  if (!parsed.success) throw httpError(400, "Invalid policy status");
+  const body = parsed.data;
   const changed = await pool.query("UPDATE clients SET policy_state=$1,last_seen_at=now() WHERE id=$2 AND api_key_hash=$3 RETURNING id", [body.state, body.clientId, digest(body.apiKey)]);
   if (!changed.rows[0]) throw httpError(401);
   await audit("usb_policy_applied", { clientId: body.clientId, payload: { state: body.state, detail: body.detail } });
+  return { ok: true };
+});
+app.post("/api/client/usb-events", async (request) => {
+  const apiKey = request.headers["x-client-key"];
+  const clientId = request.headers["x-client-id"];
+  const body = z.object({
+    eventType: z.enum(["inserted", "removed"]),
+    deviceName: z.string().trim().min(1).max(300),
+    deviceId: z.string().trim().max(500).optional(),
+    volumes: z.array(z.string().max(32)).max(20).optional(),
+  }).parse(request.body);
+  if (typeof apiKey !== "string" || typeof clientId !== "string") throw httpError(401);
+  const changed = await pool.query<{ id: string }>(
+    "UPDATE clients SET last_seen_at=now() WHERE id=$1 AND api_key_hash=$2 RETURNING id",
+    [clientId, digest(apiKey)],
+  );
+  if (!changed.rows[0]) throw httpError(401);
+  await audit(body.eventType === "inserted" ? "usb_device_inserted" : "usb_device_removed", {
+    clientId,
+    payload: { deviceName: body.deviceName, deviceId: body.deviceId, volumes: body.volumes ?? [] },
+  });
+  return { ok: true };
+});
+app.post("/api/client/usb-write-events", async (request) => {
+  const apiKey = request.headers["x-client-key"];
+  const clientId = request.headers["x-client-id"];
+  const body = z.object({
+    action: z.enum(["created", "updated", "renamed"]),
+    volumeRoot: z.string().regex(/^[A-Za-z]:\\$/),
+    fileName: z.string().trim().min(1).max(260),
+    extension: z.string().trim().max(32),
+    relativePath: z.string().trim().min(1).max(1000),
+  }).parse(request.body);
+  if (typeof apiKey !== "string" || typeof clientId !== "string") throw httpError(401);
+  const changed = await pool.query<{ id: string }>(
+    "UPDATE clients SET last_seen_at=now() WHERE id=$1 AND api_key_hash=$2 RETURNING id",
+    [clientId, digest(apiKey)],
+  );
+  if (!changed.rows[0]) throw httpError(401);
+  await audit("usb_file_written", { clientId, payload: body });
   return { ok: true };
 });
 app.post("/api/client/uninstall/authorize", async (request) => {
@@ -263,6 +504,40 @@ app.post("/api/client/uninstall/authorize", async (request) => {
   );
   if (!authorized.rows[0]) throw httpError(401, "Invalid or expired uninstall authorization");
   await audit("client_uninstall_authorized", { clientId: body.clientId });
+  return { ok: true };
+});
+app.post("/api/client/uninstall/complete", async (request) => {
+  const body = z.object({
+    clientId: z.string().uuid(),
+    apiKey: z.string().min(20),
+    token: z.string().min(20),
+  }).parse(request.body);
+  const connection = await pool.connect();
+  let client: { id: string; name: string } | undefined;
+  try {
+    await connection.query("BEGIN");
+    const selected = await connection.query<{ id: string; name: string }>(
+      `SELECT clients.id,clients.name
+         FROM clients
+         JOIN client_uninstall_tokens AS uninstall ON uninstall.client_id=clients.id
+        WHERE clients.id=$1 AND clients.api_key_hash=$2 AND uninstall.token_hash=$3
+          AND uninstall.consumed_at IS NOT NULL AND uninstall.expires_at>now()
+        FOR UPDATE`,
+      [body.clientId, digest(body.apiKey), digest(body.token)],
+    );
+    client = selected.rows[0];
+    if (!client) throw httpError(401, "Invalid or expired uninstall completion authorization");
+    await connection.query("DELETE FROM audit_events WHERE client_id=$1", [client.id]);
+    await connection.query("DELETE FROM tasks WHERE client_id=$1", [client.id]);
+    await connection.query("DELETE FROM clients WHERE id=$1", [client.id]);
+    await connection.query("COMMIT");
+  } catch (error) {
+    await connection.query("ROLLBACK");
+    throw error;
+  } finally {
+    connection.release();
+  }
+  await audit("client_uninstalled", { payload: { clientId: client.id, name: client.name } });
   return { ok: true };
 });
 
