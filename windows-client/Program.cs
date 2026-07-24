@@ -1,5 +1,13 @@
 using Microsoft.Extensions.Options;
 using UsbControl.Client;
+using System.Windows.Forms;
+
+if (args.Any(argument => string.Equals(argument, "--tray", StringComparison.OrdinalIgnoreCase)))
+{
+    ApplicationConfiguration.Initialize();
+    Application.Run(new UsbControlTrayContext());
+    return;
+}
 
 var builder = Host.CreateApplicationBuilder(args);
 builder.Services
@@ -19,6 +27,11 @@ builder.Services
 builder.Services.AddHttpClient<ControlApi>(http => http.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddSingleton<UsbVolumeDiscovery>();
 builder.Services.AddSingleton<UsbStoragePolicyService>();
+builder.Services.AddSingleton<UsbCopyService>();
+builder.Services.AddSingleton<PolicySyncSignal>();
 builder.Services.AddHostedService<PolicyWorker>();
+builder.Services.AddHostedService<ClientNotificationWorker>();
+builder.Services.AddHostedService<UsbDeviceEventMonitor>();
+builder.Services.AddHostedService<UsbWriteAuditMonitor>();
 builder.Services.AddWindowsService(options => options.ServiceName = "UsbControlClient");
 await builder.Build().RunAsync();

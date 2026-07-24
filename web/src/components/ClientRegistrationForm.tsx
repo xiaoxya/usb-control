@@ -24,6 +24,7 @@ export function buildClientConfiguration(
       ServerUrl: serverUrl.replace(/\/$/, ""),
       ClientId: client.clientId,
       ApiKey: client.apiKey,
+      RequestToken: client.requestToken,
       PolicyPollSeconds: policyPollSeconds,
     },
   }, null, 2);
@@ -106,7 +107,7 @@ export function ClientRegistrationForm({ defaultServerUrl, onRegister }: ClientR
           <div className="security-note"><LockSimple weight="fill" /><p>配置包含客户端身份凭据，请立即下载并安全保存。</p></div>
           <label>Client ID<input aria-label="Client ID" value={registered.clientId} readOnly /></label>
           <label className="configuration-label">客户端配置<textarea aria-label="客户端配置" value={configuration} rows={7} readOnly /></label>
-          <button type="button" className="primary-button full-width" onClick={downloadConfiguration}><DownloadSimple />下载 appsettings.json</button>
+          <button type="button" className="primary-button full-width" onClick={downloadConfiguration}><DownloadSimple />下载配置文件</button>
         </div>}
       </div>
     </section>
@@ -115,11 +116,11 @@ export function ClientRegistrationForm({ defaultServerUrl, onRegister }: ClientR
       <div className="step-marker">3</div>
       <div className="step-content">
         <div className="step-title"><div><strong>下载并安装</strong><small>部署到 Windows 客户端</small></div>{downloaded ? <CaretUp /> : <CaretDown />}</div>
-        {downloaded && <div className="installation-complete"><p><Check weight="bold" />配置已下载</p><ol><li>将配置文件与 EXE 安装包放在同一目录</li><li>以管理员身份运行安装程序</li><li>返回此页面等待首次连接</li></ol><button type="button" className="text-button" onClick={startAnother}>继续添加客户端</button></div>}
+        {downloaded && <div className="installation-complete"><p><Check weight="bold" />配置已下载</p><ol><li>将 appsettings.json 与 EXE 安装包放在同一目录</li><li>以管理员身份运行安装程序</li><li>用户重新登录后，任务栏会显示 USB Control 图标</li></ol><button type="button" className="text-button" onClick={startAnother}>继续添加客户端</button></div>}
       </div>
     </section>
 
     {error && <p className="inline-alert" role="alert">{error}</p>}
-    <div className="install-help"><Info weight="fill" /><div><strong>如何安装？</strong><p>将下载的 appsettings.json 放到客户端程序所在目录，然后运行 Windows 客户端 EXE 安装程序，服务会自动启动。</p><a href="#client-installation-step">查看部署说明</a></div></div>
+    <div className="install-help"><Info weight="fill" /><div><strong>如何安装？</strong><p>只需将下载的 appsettings.json 与安装包放在同一目录。安装程序会自动为任务栏功能生成所需的受限配置。</p><a href="#client-installation-step">查看部署说明</a></div></div>
   </aside>;
 }

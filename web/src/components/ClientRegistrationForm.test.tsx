@@ -8,6 +8,7 @@ describe("ClientRegistrationForm", () => {
       clientId: "d0eb6f4a-fc4f-49a8-b404-013998a54f2c",
       name: "Finance PC",
       apiKey: "generated-client-api-key-that-is-long-enough",
+      requestToken: "generated-request-token-that-is-long-enough",
     });
     render(<ClientRegistrationForm defaultServerUrl="https://usb.example.test" onRegister={onRegister} />);
 
@@ -21,7 +22,7 @@ describe("ClientRegistrationForm", () => {
 
   it("normalizes the server URL in downloaded configuration", () => {
     const configuration = buildClientConfiguration(
-      { clientId: "client-id", name: "PC", apiKey: "api-key" },
+      { clientId: "client-id", name: "PC", apiKey: "api-key", requestToken: "request-token" },
       "https://usb.example.test/",
       30,
     );
@@ -29,6 +30,7 @@ describe("ClientRegistrationForm", () => {
       ServerUrl: "https://usb.example.test",
       ClientId: "client-id",
       ApiKey: "api-key",
+      RequestToken: "request-token",
       PolicyPollSeconds: 30,
     });
   });

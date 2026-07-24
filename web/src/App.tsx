@@ -11,14 +11,16 @@ import {
   WarningCircle,
   WifiSlash,
 } from "@phosphor-icons/react";
-import { api, apiBase, type Session } from "./api";
+import { api, apiBase, type AuditEvent, type AuditFilters, type CopyApproval, type Session } from "./api";
+import { AuditLogPanel } from "./components/AuditLogPanel";
+import { CopyApprovalPanel } from "./components/CopyApprovalPanel";
 import {
   ClientPolicyCard,
   getClientHealth,
   type ClientHealth,
   type ManagedClient,
 } from "./components/ClientPolicyCard";
-import { ClientRegistrationForm } from "./components/ClientRegistrationForm";
+import { buildClientConfiguration, ClientRegistrationForm } from "./components/ClientRegistrationForm";
 import { ChangePasswordDialog } from "./components/ChangePasswordDialog";
 import { UninstallAuthorizationDialog } from "./components/UninstallAuthorizationDialog";
 import "./styles.css";
@@ -50,28 +52,43 @@ export function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [sessionLoading, setSessionLoading] = useState(true);
   const [clients, setClients] = useState<ManagedClient[]>([]);
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [auditFilters, setAuditFilters] = useState<AuditFilters>({ category: "all", from: "", to: "" });
+  const [auditPage, setAuditPage] = useState(1);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [copyApprovals, setCopyApprovals] = useState<CopyApproval[]>([]);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ClientFilter>("all");
   const [refreshing, setRefreshing] = useState(false);
   const [pendingClientId, setPendingClientId] = useState<string | null>(null);
   const [uninstallPendingClientId, setUninstallPendingClientId] = useState<string | null>(null);
+  const [approvalPendingId, setApprovalPendingId] = useState<string | null>(null);
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
   const [successNotice, setSuccessNotice] = useState("");
   const [uninstallAuthorization, setUninstallAuthorization] = useState<{ clientName: string; token: string; expiresAt: string } | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (showRefreshing = true) => {
     if (!session) return;
-    setRefreshing(true);
+    if (showRefreshing) setRefreshing(true);
     try {
-      setClients(await api.clients());
+      const canApprove = session.user.role === "admin" || session.user.role === "approver";
+      const [latestClients, latestAuditEvents, latestApprovals] = await Promise.all([
+        api.clients(),
+        api.auditEvents(auditFilters, auditPage),
+        canApprove ? api.pendingCopyApprovals() : Promise.resolve([]),
+      ]);
+      setClients(latestClients);
+      setAuditEvents(latestAuditEvents.items);
+      setAuditTotal(latestAuditEvents.total);
+      setCopyApprovals(latestApprovals);
       setLastUpdated(new Date());
       setError("");
     } finally {
-      setRefreshing(false);
+      if (showRefreshing) setRefreshing(false);
     }
-  }, [session]);
+  }, [auditFilters, auditPage, session]);
 
   useEffect(() => {
     void api.session()
@@ -110,6 +127,20 @@ export function App() {
     }
   }
 
+  async function changeWriteProtection(id: string, enabled: boolean) {
+    if (!session) return;
+    setPendingClientId(id);
+    setError("");
+    try {
+      await api.changeWriteProtection(id, enabled);
+      await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "只读控制更新失败");
+    } finally {
+      setPendingClientId(null);
+    }
+  }
+
   async function registerClient(name: string) {
     if (!session) throw new Error("登录状态已失效");
     const registered = await api.registerClient(name);
@@ -139,10 +170,64 @@ export function App() {
     }
   }
 
+  async function regenerateClientConfiguration(client: ManagedClient) {
+    setError("");
+    try {
+      if (!window.confirm(`重新生成 ${client.name} 的完整配置会立即使旧客户端配置失效。是否继续？`)) return;
+      const registered = await api.regenerateClientConfiguration(client.id);
+      const configuration = buildClientConfiguration(registered, apiBase || window.location.origin, 30);
+      const url = URL.createObjectURL(new Blob([configuration], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "appsettings.json";
+      document.body.append(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setSuccessNotice(`${client.name} 的完整配置已下载。请用新版安装包覆盖安装。`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "客户端配置生成失败");
+    }
+  }
+
+  async function deleteClient(client: ManagedClient) {
+    if (!window.confirm(`删除从未联机的客户端“${client.name}”？此操作不可恢复。`)) return;
+    setError("");
+    try {
+      await api.deleteClient(client.id);
+      await refresh();
+      setSuccessNotice(`已删除 ${client.name}。`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "客户端删除失败");
+    }
+  }
+
+  async function decideCopyRequest(id: string, approved: boolean) {
+    setApprovalPendingId(id);
+    setError("");
+    try {
+      if (approved) await api.approveTask(id);
+      else await api.rejectTask(id);
+      await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "审批操作失败");
+    } finally {
+      setApprovalPendingId(null);
+    }
+  }
+
   const clientStats = useMemo(() => clients.reduce((stats, client) => {
     stats[getClientHealth(client)] += 1;
     return stats;
   }, { healthy: 0, warning: 0, offline: 0, pending: 0 }), [clients]);
+
+  useEffect(() => {
+    if (clientStats.pending === 0) return;
+    const timer = window.setInterval(() => {
+      void refresh(false).catch((caught: Error) => setError(caught.message));
+    }, 3_000);
+    return () => window.clearInterval(timer);
+  }, [clientStats.pending, refresh]);
 
   const filteredClients = useMemo(() => {
     const normalizedQuery = query.trim().toLocaleLowerCase("zh-CN");
@@ -163,6 +248,11 @@ export function App() {
     } finally {
       setSession(null);
       setClients([]);
+      setAuditEvents([]);
+      setAuditFilters({ category: "all", from: "", to: "" });
+      setAuditPage(1);
+      setAuditTotal(0);
+      setCopyApprovals([]);
     }
   }
 
@@ -219,16 +309,19 @@ export function App() {
           <div className="client-table" role="table" aria-label="客户端 USB 策略">
             <div className="client-table-header" role="row"><span role="columnheader">客户端名称</span><span role="columnheader">USB 存储访问</span><span role="columnheader">策略状态</span><span role="columnheader">最后联机时间</span><span role="columnheader">操作</span></div>
             <div className="client-table-body" role="rowgroup">
-              {filteredClients.length ? filteredClients.map((client) => <ClientPolicyCard key={client.id} client={client} pending={pendingClientId === client.id} uninstallPending={uninstallPendingClientId === client.id} onChange={canChange ? changePolicy : () => setError("只有管理员可以修改策略")} onAuthorizeUninstall={canChange ? authorizeUninstall : undefined} />) : <div className="empty-state"><Desktop /><strong>{clients.length ? "没有符合条件的客户端" : "暂无已注册客户端"}</strong><p>{clients.length ? "调整搜索词或筛选条件后重试。" : "请使用右侧流程添加第一台 Windows 客户端。"}</p></div>}
+              {filteredClients.length ? filteredClients.map((client) => <ClientPolicyCard key={client.id} client={client} pending={pendingClientId === client.id} uninstallPending={uninstallPendingClientId === client.id} onChange={canChange ? changePolicy : () => setError("只有管理员可以修改策略")} onChangeWriteProtection={canChange ? changeWriteProtection : () => setError("只有管理员可以修改策略")} onAuthorizeUninstall={canChange ? authorizeUninstall : undefined} onRegenerateConfiguration={canChange ? regenerateClientConfiguration : undefined} onDelete={canChange ? deleteClient : undefined} />) : <div className="empty-state"><Desktop /><strong>{clients.length ? "没有符合条件的客户端" : "暂无已注册客户端"}</strong><p>{clients.length ? "调整搜索词或筛选条件后重试。" : "请使用右侧流程添加第一台 Windows 客户端。"}</p></div>}
             </div>
             <div className="table-footer"><span>共 {filteredClients.length} 条</span><div className="pagination"><button disabled aria-label="上一页">‹</button><button className="current-page">1</button><button disabled aria-label="下一页">›</button></div><span>10 条/页</span></div>
           </div>
 
-          {(clientStats.warning + clientStats.pending) > 0 && <div className="anomaly-callout"><WarningCircle weight="fill" /><div><strong>发现 {clientStats.warning + clientStats.pending} 台异常客户端</strong><p>策略状态未完成同步，请优先检查设备连接并重试。</p><button type="button" className="text-button" onClick={() => setFilter("warning")}>查看异常客户端</button></div></div>}
+          {clientStats.pending > 0 && <div className="sync-callout"><Clock weight="fill" /><div><strong>{clientStats.pending} 台客户端正在同步策略</strong><p>通常需要 5–10 秒；如持续显示同步中，请检查客户端服务是否正在运行。</p></div></div>}
+          {clientStats.warning > 0 && <div className="anomaly-callout"><WarningCircle weight="fill" /><div><strong>发现 {clientStats.warning} 台异常客户端</strong><p>策略未能完成同步，请检查设备连接和 Windows 客户端服务。</p><button type="button" className="text-button" onClick={() => setFilter("warning")}>查看异常客户端</button></div></div>}
         </section>
 
         {canChange ? <ClientRegistrationForm defaultServerUrl={defaultServerUrl} onRegister={registerClient} /> : <aside className="registration-panel readonly-panel"><ShieldCheck weight="fill" /><h2>只读访问</h2><p>当前角色可以查看客户端策略，但只有管理员可以注册客户端或修改策略。</p></aside>}
       </div>
+      {(session.user.role === "admin" || session.user.role === "approver") && <CopyApprovalPanel approvals={copyApprovals} pendingId={approvalPendingId} onApprove={(id) => void decideCopyRequest(id, true)} onReject={(id) => void decideCopyRequest(id, false)} />}
+      <AuditLogPanel events={auditEvents} filters={auditFilters} total={auditTotal} page={auditPage} onFiltersChange={(filters) => { setAuditFilters(filters); setAuditPage(1); }} onPageChange={setAuditPage} />
     </main>
     {passwordDialogOpen && <ChangePasswordDialog onClose={() => setPasswordDialogOpen(false)} onSubmit={changePassword} />}
     {uninstallAuthorization && <UninstallAuthorizationDialog {...uninstallAuthorization} onClose={() => setUninstallAuthorization(null)} />}

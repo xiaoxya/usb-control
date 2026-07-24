@@ -5,7 +5,9 @@ USB Control 是一套面向 Windows 终端的 USB 大容量存储集中管理系
 ## 功能
 
 - Windows 客户端注册及 `appsettings.json` 配置下载；
-- USB 大容量存储启用、禁用与策略状态上报；
+- USB 大容量存储启用、禁用、只读控制与策略状态上报；
+- 客户端托盘一键申请临时 USB 写入，管理员审批后限时开放写入；
+- USB 设备拔插、文件写入、策略和审批操作日志；
 - 客户端在线状态、合规状态和策略版本展示；
 - 基于角色的管理权限（管理员、操作员、审批员）；
 - HttpOnly Cookie 登录，刷新页面自动恢复会话；
@@ -65,6 +67,28 @@ docker compose ps
 
 > `BOOTSTRAP_ADMIN_PASSWORD` 只用于首次创建管理员。管理员已经存在时，修改 `.env` 不会重置当前密码。
 
+## 数据库备份与迁移
+
+服务端使用 PostgreSQL，支持通过 `pg_dump` 和 `pg_restore` 进行完整备份、恢复和服务器迁移。以下命令在包含 `docker-compose.yml` 的项目目录执行。
+
+导出备份：
+
+```bash
+docker compose exec -T postgres \
+  pg_dump -U usb_control -d usb_control -Fc > usb-control-$(date +%F).dump
+```
+
+在新服务器启动同版本服务后，恢复备份：
+
+```bash
+docker compose exec -T postgres \
+  pg_restore -U usb_control -d usb_control --clean --if-exists < usb-control-YYYY-MM-DD.dump
+```
+
+恢复会替换目标数据库中的现有数据。迁移前应停止管理操作、保留旧服务器和备份文件，并将 `.env` 中的 `JWT_SECRET`、数据库密码等安全配置安全迁移到新服务器。服务器地址变化时，还需要为 Windows 客户端重新生成并部署指向新地址的 `appsettings.json`。
+
+更多备份、升级和恢复细节见 [部署文档](DEPLOYMENT.md#9-备份与恢复)。
+
 ## Windows 客户端
 
 1. 以管理员身份登录 Web 管理台。
@@ -90,7 +114,7 @@ dotnet publish windows-client/UsbControl.Client.csproj `
 输出文件：
 
 ```text
-windows-client/artifacts/installer/UsbControl.Client.Setup-1.1.0-win-x64.exe
+windows-client/artifacts/installer/UsbControl.Client.Setup-1.4.4-win-x64.exe
 ```
 
 客户端构建、静默安装和受控卸载的更多说明见 [Windows 客户端文档](windows-client/README.md)。
@@ -122,6 +146,8 @@ dotnet build windows-client/UsbControl.Client.csproj -c Release
 - 一次性卸载授权码与客户端绑定、10 分钟过期、验证成功后立即失效。
 - 受控卸载能限制普通用户和标准卸载流程，但无法绝对阻止拥有本机管理员或 SYSTEM 权限的人直接删除服务和文件。
 - 当前安装包未进行 Authenticode 签名，正式分发前建议使用组织代码签名证书签名。
+- Windows 服务不能直接显示用户任务栏图标；安装包会在登录用户会话中启动独立的 **USB Control** 托盘界面。该界面可提交临时 USB 写入申请，服务 API Key 仍受 SYSTEM/管理员 ACL 保护。
+- 启用“只读控制”后，管理员或审批员在 Dashboard 批准写入申请才会临时开放 USB 写入；请求、审批和结果都会写入操作日志。
 
 ## 部署文档
 
