@@ -21,6 +21,8 @@ builder.Services
         "UsbControl:ClientId must be the UUID returned by client enrollment.")
     .Validate(options => !string.IsNullOrWhiteSpace(options.ApiKey) && options.ApiKey.Length >= 32,
         "UsbControl:ApiKey must be the key returned by client enrollment.")
+    .Validate(options => !string.IsNullOrWhiteSpace(options.RequestToken) && options.RequestToken.Length >= 20,
+        "UsbControl:RequestToken must be the token returned by client enrollment.")
     .Validate(options => options.PolicyPollSeconds is >= 10 and <= 3600,
         "UsbControl:PolicyPollSeconds must be between 10 and 3600.")
     .ValidateOnStart();
@@ -29,6 +31,7 @@ builder.Services.AddSingleton<UsbVolumeDiscovery>();
 builder.Services.AddSingleton<UsbStoragePolicyService>();
 builder.Services.AddSingleton<UsbCopyService>();
 builder.Services.AddSingleton<PolicySyncSignal>();
+builder.Services.AddHostedService<TraySettingsProvisioner>();
 builder.Services.AddHostedService<PolicyWorker>();
 builder.Services.AddHostedService<ClientNotificationWorker>();
 builder.Services.AddHostedService<UsbDeviceEventMonitor>();

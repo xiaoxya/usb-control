@@ -1,13 +1,13 @@
 import { jwtVerify, SignJWT } from "jose";
 import { z } from "zod";
 
-export type Role = "admin" | "operator" | "approver";
+export type Role = "admin" | "approver" | "auditor";
 export type User = { id: string; username: string; role: Role; sessionVersion: number };
 
 const sessionClaims = z.object({
   sub: z.string().uuid(),
   username: z.string().min(1),
-  role: z.enum(["admin", "operator", "approver"]),
+  role: z.enum(["admin", "approver", "auditor"]),
   sessionVersion: z.number().int().positive(),
 });
 

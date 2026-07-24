@@ -10,6 +10,5 @@ export default defineConfig(({ mode }) => {
       allowedHosts: ["terminal.local"],
       proxy: { "/api": environment.VITE_DEV_PROXY_TARGET || "http://localhost:3000" },
     },
-    test: { environment: "jsdom", setupFiles: "./src/test-setup.ts" },
   };
 });

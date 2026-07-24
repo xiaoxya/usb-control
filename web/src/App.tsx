@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowsClockwise,
+  CaretDown,
   CheckCircle,
   Clock,
   Desktop,
@@ -8,10 +9,11 @@ import {
   Password,
   ShieldCheck,
   SignOut,
+  Users,
   WarningCircle,
   WifiSlash,
 } from "@phosphor-icons/react";
-import { api, apiBase, type AuditEvent, type AuditFilters, type CopyApproval, type Session } from "./api";
+import { api, apiBase, type AuditEvent, type AuditFilters, type CopyApproval, type ManagedUser, type Session, type UserRole } from "./api";
 import { AuditLogPanel } from "./components/AuditLogPanel";
 import { CopyApprovalPanel } from "./components/CopyApprovalPanel";
 import {
@@ -23,6 +25,7 @@ import {
 import { buildClientConfiguration, ClientRegistrationForm } from "./components/ClientRegistrationForm";
 import { ChangePasswordDialog } from "./components/ChangePasswordDialog";
 import { UninstallAuthorizationDialog } from "./components/UninstallAuthorizationDialog";
+import { roleLabel, UserManagementPanel } from "./components/UserManagementPanel";
 import "./styles.css";
 
 type ClientFilter = "all" | ClientHealth;
@@ -57,6 +60,7 @@ export function App() {
   const [auditPage, setAuditPage] = useState(1);
   const [auditTotal, setAuditTotal] = useState(0);
   const [copyApprovals, setCopyApprovals] = useState<CopyApproval[]>([]);
+  const [users, setUsers] = useState<ManagedUser[]>([]);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ClientFilter>("all");
@@ -64,7 +68,10 @@ export function App() {
   const [pendingClientId, setPendingClientId] = useState<string | null>(null);
   const [uninstallPendingClientId, setUninstallPendingClientId] = useState<string | null>(null);
   const [approvalPendingId, setApprovalPendingId] = useState<string | null>(null);
+  const [userPendingId, setUserPendingId] = useState<string | null>(null);
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [userManagementOpen, setUserManagementOpen] = useState(false);
   const [successNotice, setSuccessNotice] = useState("");
   const [uninstallAuthorization, setUninstallAuthorization] = useState<{ clientName: string; token: string; expiresAt: string } | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
@@ -74,15 +81,17 @@ export function App() {
     if (showRefreshing) setRefreshing(true);
     try {
       const canApprove = session.user.role === "admin" || session.user.role === "approver";
-      const [latestClients, latestAuditEvents, latestApprovals] = await Promise.all([
+      const [latestClients, latestAuditEvents, latestApprovals, latestUsers] = await Promise.all([
         api.clients(),
         api.auditEvents(auditFilters, auditPage),
         canApprove ? api.pendingCopyApprovals() : Promise.resolve([]),
+        session.user.role === "admin" ? api.users() : Promise.resolve([]),
       ]);
       setClients(latestClients);
       setAuditEvents(latestAuditEvents.items);
       setAuditTotal(latestAuditEvents.total);
       setCopyApprovals(latestApprovals);
+      setUsers(latestUsers);
       setLastUpdated(new Date());
       setError("");
     } finally {
@@ -154,6 +163,46 @@ export function App() {
     setSession(replacement);
     setPasswordDialogOpen(false);
     setSuccessNotice("密码已修改，其他设备上的旧登录会话已失效。");
+  }
+
+  async function createUser(username: string, password: string, role: UserRole) {
+    if (!session) throw new Error("登录状态已失效");
+    await api.createUser(username, password, role);
+    await refresh(false);
+    setSuccessNotice(`已创建 ${roleLabel(role)}“${username}”。`);
+  }
+
+  async function updateUser(id: string, changes: Partial<Pick<ManagedUser, "role" | "active">>) {
+    if (!session) return;
+    setUserPendingId(id);
+    setError("");
+    try {
+      const updated = await api.updateUser(id, changes);
+      await refresh(false);
+      setSuccessNotice(`已更新用户“${updated.username}”。`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "用户更新失败");
+    } finally {
+      setUserPendingId(null);
+    }
+  }
+
+  async function deleteUser(id: string) {
+    if (!session) return;
+    const user = users.find((item) => item.id === id);
+    if (!user) return;
+    if (!window.confirm(`删除用户“${user.username}”？该用户将无法再登录，但已有操作日志会被保留。`)) return;
+    setUserPendingId(id);
+    setError("");
+    try {
+      await api.deleteUser(id);
+      await refresh(false);
+      setSuccessNotice(`已删除用户“${user.username}”，其历史操作日志已保留。`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "用户删除失败");
+    } finally {
+      setUserPendingId(null);
+    }
   }
 
   async function authorizeUninstall(client: ManagedClient) {
@@ -253,6 +302,7 @@ export function App() {
       setAuditPage(1);
       setAuditTotal(0);
       setCopyApprovals([]);
+      setUsers([]);
     }
   }
 
@@ -280,7 +330,21 @@ export function App() {
   return <div className="app-shell">
     <header className="topbar">
       <div className="brand"><span className="brand-shield"><ShieldCheck weight="fill" /></span><strong>USB 设备管理台</strong></div>
-      <div className="topbar-actions"><span className="avatar">{initials}</span><div className="user-meta"><strong>{session.user.username}</strong><small>{session.user.role === "admin" ? "管理员" : session.user.role}</small></div><button className="icon-button" aria-label="修改密码" title="修改密码" onClick={() => setPasswordDialogOpen(true)}><Password /></button><button className="icon-button" aria-label="退出登录" onClick={() => void logout()}><SignOut /></button></div>
+      <div className="topbar-actions">
+        <div className="account-menu">
+          <button className="account-menu-trigger" type="button" aria-haspopup="menu" aria-expanded={accountMenuOpen} onClick={() => setAccountMenuOpen((open) => !open)}>
+            <span className="avatar">{initials}</span>
+            <span className="user-meta"><strong>{session.user.username}</strong><small>{roleLabel(session.user.role)}</small></span>
+            <CaretDown className={accountMenuOpen ? "account-menu-caret open" : "account-menu-caret"} weight="bold" />
+          </button>
+          {accountMenuOpen && <div className="account-menu-popover" role="menu" aria-label="账户菜单">
+            <div className="account-menu-summary"><strong>{session.user.username}</strong><span>{roleLabel(session.user.role)}</span></div>
+            {session.user.role === "admin" && <button type="button" role="menuitem" onClick={() => { setAccountMenuOpen(false); setUserManagementOpen(true); }}><Users />用户管理</button>}
+            <button type="button" role="menuitem" onClick={() => { setAccountMenuOpen(false); setPasswordDialogOpen(true); }}><Password />修改密码</button>
+            <button type="button" role="menuitem" className="account-menu-logout" onClick={() => void logout()}><SignOut />退出登录</button>
+          </div>}
+        </div>
+      </div>
     </header>
 
     <main className="dashboard">
@@ -323,6 +387,7 @@ export function App() {
       {(session.user.role === "admin" || session.user.role === "approver") && <CopyApprovalPanel approvals={copyApprovals} pendingId={approvalPendingId} onApprove={(id) => void decideCopyRequest(id, true)} onReject={(id) => void decideCopyRequest(id, false)} />}
       <AuditLogPanel events={auditEvents} filters={auditFilters} total={auditTotal} page={auditPage} onFiltersChange={(filters) => { setAuditFilters(filters); setAuditPage(1); }} onPageChange={setAuditPage} />
     </main>
+    {userManagementOpen && <UserManagementPanel users={users} currentUserId={session.user.id} pendingId={userPendingId} onClose={() => setUserManagementOpen(false)} onCreate={createUser} onUpdate={updateUser} onDelete={deleteUser} />}
     {passwordDialogOpen && <ChangePasswordDialog onClose={() => setPasswordDialogOpen(false)} onSubmit={changePassword} />}
     {uninstallAuthorization && <UninstallAuthorizationDialog {...uninstallAuthorization} onClose={() => setUninstallAuthorization(null)} />}
     <footer className="app-footer"><span>© 2026 USB Control</span><span>Windows USB 存储安全管理</span></footer>

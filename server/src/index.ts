@@ -1,4 +1,5 @@
 import { mkdir } from "node:fs/promises";
+import { isIP } from "node:net";
 import cookie from "@fastify/cookie";
 import cors from "@fastify/cors";
 import websocket from "@fastify/websocket";
@@ -13,7 +14,7 @@ import { SessionTokens, type Role, type User } from "./session.js";
 
 const environment = z.object({
   DATABASE_URL: z.string().url(), REDIS_URL: z.string().url().optional(),
-  JWT_SECRET: z.string().min(32), BOOTSTRAP_ADMIN_PASSWORD: z.string().min(12),
+  JWT_SECRET: z.string().min(32), BOOTSTRAP_ADMIN_PASSWORD: z.string().min(8),
   FILE_STORAGE_PATH: z.string().default("./data/files"), CORS_ORIGIN: z.string().default("http://localhost:5173"),
   COOKIE_SECURE: z.enum(["true", "false"]).default("false").transform((value) => value === "true"),
 }).parse(process.env);
@@ -56,7 +57,7 @@ async function authenticate(request: FastifyRequest) {
   } catch {
     throw httpError(401, "Invalid or expired session");
   }
-  const current = await pool.query<{ session_version: number }>("SELECT session_version FROM users WHERE id=$1", [user.id]);
+  const current = await pool.query<{ session_version: number }>("SELECT session_version FROM users WHERE id=$1 AND active=true", [user.id]);
   if (!current.rows[0] || current.rows[0].session_version !== user.sessionVersion) {
     throw httpError(401, "Invalid or expired session");
   }
@@ -81,10 +82,11 @@ async function sendClient(clientId: string, message: object) {
 app.get("/health", async () => ({ status: "ok" }));
 app.post("/api/auth/login", { preHandler: validateTrustedOrigin }, async (request, reply) => {
   const body = z.object({ username: z.string().min(1), password: z.string().min(1) }).parse(request.body);
-  const result = await pool.query<{ id: string; username: string; role: Role; password_hash: string; session_version: number }>("SELECT * FROM users WHERE username=$1", [body.username]);
+  const result = await pool.query<{ id: string; username: string; role: Role; password_hash: string; session_version: number; active: boolean }>("SELECT * FROM users WHERE username=$1 AND active=true", [body.username]);
   const user = result.rows[0];
   if (!user || !verifySecret(body.password, user.password_hash)) throw httpError(401, "Invalid credentials");
   const sessionUser = { id: user.id, username: user.username, role: user.role, sessionVersion: user.session_version };
+  await pool.query("UPDATE users SET last_login_at=now() WHERE id=$1", [user.id]);
   setSessionCookie(reply, await sessions.sign(sessionUser));
   return reply.send({ user: { id: user.id, username: user.username, role: user.role } });
 });
@@ -101,7 +103,7 @@ app.post("/api/auth/logout", { preHandler: validateTrustedOrigin }, async (_requ
 app.post("/api/auth/change-password", { preHandler: authenticate }, async (request, reply) => {
   const body = z.object({
     currentPassword: z.string().min(1),
-    newPassword: z.string().min(12).max(128),
+    newPassword: z.string().min(8).max(128),
   }).parse(request.body);
   const result = await pool.query<{ password_hash: string }>("SELECT password_hash FROM users WHERE id=$1", [request.user.id]);
   const current = result.rows[0];
@@ -119,11 +121,101 @@ app.post("/api/auth/change-password", { preHandler: authenticate }, async (reque
   });
 });
 
-app.get("/api/clients", { preHandler: requireRoles("admin", "operator", "approver") }, async () => {
-  const { rows } = await pool.query("SELECT id, name, usb_storage_enabled AS \"usbStorageEnabled\", usb_write_protected AS \"usbWriteProtected\", policy_version AS \"policyVersion\", policy_state AS \"policyState\", last_seen_at AS \"lastSeenAt\" FROM clients ORDER BY name");
+const userRoleSchema = z.enum(["admin", "approver", "auditor"]);
+const usernameSchema = z.string().trim().regex(/^[\p{Script=Han}A-Za-z0-9._·-]{2,64}$/u, "用户名需为 2-64 个汉字、字母、数字或 . _ - ·");
+
+app.get("/api/users", { preHandler: requireRoles("admin") }, async () => {
+  const { rows } = await pool.query(
+    "SELECT id,username,role,active,created_at AS \"createdAt\",last_login_at AS \"lastLoginAt\" FROM users ORDER BY created_at ASC",
+  );
   return rows;
 });
-app.get("/api/audit-events", { preHandler: requireRoles("admin", "operator", "approver") }, async (request) => {
+
+app.post("/api/users", { preHandler: requireRoles("admin") }, async (request, reply) => {
+  const body = z.object({ username: usernameSchema, password: z.string().min(8).max(128), role: userRoleSchema }).parse(request.body);
+  const existing = await pool.query("SELECT id FROM users WHERE username=$1", [body.username]);
+  if (existing.rows[0]) throw httpError(409, "Username is already in use");
+  const { rows } = await pool.query<{ id: string; username: string; role: Role; active: boolean; createdAt: string; lastLoginAt: string | null }>(
+    "INSERT INTO users(username,password_hash,role) VALUES($1,$2,$3) RETURNING id,username,role,active,created_at AS \"createdAt\",last_login_at AS \"lastLoginAt\"",
+    [body.username, hashSecret(body.password), body.role],
+  );
+  await audit("user_created", { actorUserId: request.user.id, payload: { userId: rows[0].id, username: rows[0].username, role: rows[0].role } });
+  return reply.code(201).send(rows[0]);
+});
+
+app.patch("/api/users/:id", { preHandler: requireRoles("admin") }, async (request) => {
+  const params = z.object({ id: z.string().uuid() }).parse(request.params);
+  const body = z.object({ role: userRoleSchema.optional(), active: z.boolean().optional() }).refine((value) => value.role !== undefined || value.active !== undefined, "No user changes supplied").parse(request.body);
+  const connection = await pool.connect();
+  try {
+    await connection.query("BEGIN");
+    const target = await connection.query<{ id: string; username: string; role: Role; active: boolean }>("SELECT id,username,role,active FROM users WHERE id=$1 FOR UPDATE", [params.id]);
+    const current = target.rows[0];
+    if (!current) throw httpError(404, "User not found");
+    const nextRole = body.role ?? current.role;
+    const nextActive = body.active ?? current.active;
+    if (current.id === request.user.id && (nextRole !== "admin" || !nextActive)) throw httpError(400, "You cannot remove your own administrator access");
+    if (current.role === "admin" && current.active && (nextRole !== "admin" || !nextActive)) {
+      const otherAdmins = await connection.query<{ count: string }>("SELECT count(*) FROM users WHERE role='admin' AND active=true AND id<>$1", [current.id]);
+      if (Number(otherAdmins.rows[0].count) === 0) throw httpError(400, "At least one active administrator is required");
+    }
+    const { rows } = await connection.query<{ id: string; username: string; role: Role; active: boolean; createdAt: string; lastLoginAt: string | null }>(
+      "UPDATE users SET role=$1,active=$2,session_version=session_version+1 WHERE id=$3 RETURNING id,username,role,active,created_at AS \"createdAt\",last_login_at AS \"lastLoginAt\"",
+      [nextRole, nextActive, current.id],
+    );
+    await connection.query("INSERT INTO audit_events(actor_user_id,event_type,payload) VALUES($1,$2,$3)", [
+      request.user.id,
+      "user_updated",
+      JSON.stringify({ userId: rows[0].id, username: rows[0].username, role: rows[0].role, active: rows[0].active }),
+    ]);
+    await connection.query("COMMIT");
+    return rows[0];
+  } catch (error) {
+    await connection.query("ROLLBACK");
+    throw error;
+  } finally {
+    connection.release();
+  }
+});
+
+app.delete("/api/users/:id", { preHandler: requireRoles("admin") }, async (request) => {
+  const params = z.object({ id: z.string().uuid() }).parse(request.params);
+  if (params.id === request.user.id) throw httpError(400, "You cannot delete your current account");
+  const connection = await pool.connect();
+  try {
+    await connection.query("BEGIN");
+    const target = await connection.query<{ id: string; username: string; role: Role; active: boolean }>("SELECT id,username,role,active FROM users WHERE id=$1 FOR UPDATE", [params.id]);
+    const current = target.rows[0];
+    if (!current) throw httpError(404, "User not found");
+    if (current.role === "admin" && current.active) {
+      const otherAdmins = await connection.query<{ count: string }>("SELECT count(*) FROM users WHERE role='admin' AND active=true AND id<>$1", [current.id]);
+      if (Number(otherAdmins.rows[0].count) === 0) throw httpError(400, "At least one active administrator is required");
+    }
+    await connection.query(
+      "UPDATE audit_events SET payload=jsonb_set(payload,'{actorUsername}',to_jsonb($2::text),true) WHERE actor_user_id=$1",
+      [current.id, current.username],
+    );
+    await connection.query("DELETE FROM users WHERE id=$1", [current.id]);
+    await connection.query("INSERT INTO audit_events(actor_user_id,event_type,payload) VALUES($1,$2,$3)", [
+      request.user.id,
+      "user_deleted",
+      JSON.stringify({ userId: current.id, username: current.username, role: current.role }),
+    ]);
+    await connection.query("COMMIT");
+    return { ok: true };
+  } catch (error) {
+    await connection.query("ROLLBACK");
+    throw error;
+  } finally {
+    connection.release();
+  }
+});
+
+app.get("/api/clients", { preHandler: requireRoles("admin", "auditor", "approver") }, async () => {
+  const { rows } = await pool.query("SELECT id, name, usb_storage_enabled AS \"usbStorageEnabled\", usb_write_protected AS \"usbWriteProtected\", policy_version AS \"policyVersion\", policy_state AS \"policyState\", last_seen_at AS \"lastSeenAt\", host(last_ip) AS \"lastIp\" FROM clients ORDER BY name");
+  return rows;
+});
+app.get("/api/audit-events", { preHandler: requireRoles("admin", "auditor", "approver") }, async (request) => {
   const query = z.object({
     page: z.coerce.number().int().min(1).default(1),
     category: z.enum(["all", "policy", "copy", "device", "write"]).default("all"),
@@ -170,7 +262,7 @@ app.get("/api/audit-events", { preHandler: requireRoles("admin", "operator", "ap
   const { rows } = await pool.query(
     `SELECT audit.id, audit.event_type AS "eventType", audit.payload,
             audit.created_at AS "createdAt", audit.client_id AS "clientId",
-            clients.name AS "clientName", users.username AS "actorUsername"
+            clients.name AS "clientName", COALESCE(users.username, audit.payload->>'actorUsername') AS "actorUsername"
        FROM audit_events AS audit
        LEFT JOIN clients ON clients.id=audit.client_id
        LEFT JOIN users ON users.id=audit.actor_user_id
@@ -334,12 +426,19 @@ app.post("/api/client/copy-requests", async (request, reply) => {
 });
 
 app.post("/api/client/write-requests", async (request, reply) => {
-  const body = z.object({ clientId: z.string().uuid(), requestToken: z.string().min(20) }).parse(request.body);
+  const body = z.object({
+    clientId: z.string().uuid(),
+    clientName: z.string().trim().min(1).max(100).optional(),
+    requestToken: z.string().min(20),
+  }).parse(request.body);
   const client = await pool.query<{ id: string; name: string }>(
     "SELECT id,name FROM clients WHERE id=$1 AND request_token_hash=$2 AND usb_storage_enabled=true AND usb_write_protected=true",
     [body.clientId, digest(body.requestToken)],
   );
   if (!client.rows[0]) throw httpError(409, "USB write approval is unavailable because read-only control is not enabled");
+  if (body.clientName && body.clientName !== client.rows[0].name) {
+    throw httpError(401, "Client name does not match registration");
+  }
   const outstanding = await pool.query(
     "SELECT id FROM tasks WHERE client_id=$1 AND kind='usb_write_access' AND state IN ('pending_approval','queued','running')",
     [body.clientId],
@@ -351,11 +450,29 @@ app.post("/api/client/write-requests", async (request, reply) => {
      RETURNING id`,
     [body.clientId],
   );
-  await audit("usb_write_access_requested", { clientId: body.clientId, payload: { taskId: rows[0].id } });
+  await audit("usb_write_access_requested", {
+    clientId: body.clientId,
+    payload: { taskId: rows[0].id, clientName: client.rows[0].name },
+  });
   return reply.code(201).send({ id: rows[0].id, state: "pending_approval" });
 });
 
-app.post("/api/tasks", { preHandler: requireRoles("admin", "operator") }, async (request) => {
+app.get("/api/client/write-requests/:id/status", async (request) => {
+  const params = z.object({ id: z.string().uuid() }).parse(request.params);
+  const query = z.object({ clientId: z.string().uuid(), requestToken: z.string().min(20) }).parse(request.query);
+  const { rows } = await pool.query<{ state: string; detail: string | null }>(
+    `SELECT tasks.state,tasks.error_message AS detail
+       FROM tasks
+       JOIN clients ON clients.id=tasks.client_id
+      WHERE tasks.id=$1 AND tasks.client_id=$2 AND tasks.kind='usb_write_access'
+        AND clients.request_token_hash=$3`,
+    [params.id, query.clientId, digest(query.requestToken)],
+  );
+  if (!rows[0]) throw httpError(404, "Write request not found");
+  return rows[0];
+});
+
+app.post("/api/tasks", { preHandler: requireRoles("admin") }, async (request) => {
   const body = z.object({ clientId: z.string().uuid(), volumeSerial: z.string().min(1), kind: z.enum(["inventory", "read_file", "write_file"]), sourcePath: z.string().optional(), destinationPath: z.string().optional(), fileId: z.string().uuid().optional() }).superRefine((task, ctx) => {
     if (task.kind === "read_file" && !task.sourcePath) ctx.addIssue({ code: "custom", message: "sourcePath is required" });
     if (task.kind === "write_file" && (!task.destinationPath || !task.fileId)) ctx.addIssue({ code: "custom", message: "destinationPath and fileId are required" });
@@ -433,7 +550,12 @@ app.post("/api/client/tasks/:id/complete", async (request) => {
 
 app.get("/api/client/policy", async (request) => {
   const apiKey = request.headers["x-client-key"]; const clientId = request.headers["x-client-id"];
-  const { rows } = await pool.query("SELECT usb_storage_enabled AS \"enabled\",usb_write_protected AS \"writeProtected\",policy_version AS version,policy_state AS state FROM clients WHERE id=$1 AND api_key_hash=$2", [clientId, typeof apiKey === "string" ? digest(apiKey) : ""]);
+  const reportedIp = request.headers["x-client-ip"];
+  const localIp = typeof reportedIp === "string" && isIP(reportedIp) === 4 ? reportedIp : null;
+  const { rows } = await pool.query(
+    "UPDATE clients SET last_seen_at=now(),last_ip=COALESCE($1,last_ip) WHERE id=$2 AND api_key_hash=$3 RETURNING usb_storage_enabled AS \"enabled\",usb_write_protected AS \"writeProtected\",policy_version AS version,policy_state AS state",
+    [localIp, clientId, typeof apiKey === "string" ? digest(apiKey) : ""],
+  );
   if (!rows[0]) throw httpError(401);
   return rows[0];
 });
@@ -553,6 +675,7 @@ app.get("/api/client/connect", { websocket: true }, (socket, request) => {
 
 async function bootstrap() {
   await pool.query(schema);
+  await pool.query("UPDATE users SET role='auditor',session_version=session_version+1 WHERE role='operator'");
   const admin = await pool.query("SELECT id FROM users WHERE username='admin'");
   if (!admin.rows[0]) await pool.query("INSERT INTO users(username,password_hash,role) VALUES('admin',$1,'admin')", [hashSecret(environment.BOOTSTRAP_ADMIN_PASSWORD)]);
   await mkdir(environment.FILE_STORAGE_PATH, { recursive: true });

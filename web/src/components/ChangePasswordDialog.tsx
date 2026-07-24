@@ -36,8 +36,8 @@ export function ChangePasswordDialog({ onClose, onSubmit }: ChangePasswordDialog
       <div className="modal-heading"><span className="modal-icon"><Key weight="fill" /></span><div><h2 id="password-dialog-title">修改登录密码</h2><p>修改成功后，其他设备上的登录会话将立即失效。</p></div><button type="button" className="icon-button" aria-label="关闭" onClick={onClose}><X /></button></div>
       <form className="modal-form" onSubmit={submit}>
         <label>当前密码<input name="currentPassword" type="password" required autoComplete="current-password" /></label>
-        <label>新密码<input name="newPassword" type="password" required minLength={12} maxLength={128} autoComplete="new-password" /><small>至少 12 个字符，建议使用不重复的长密码。</small></label>
-        <label>确认新密码<input name="confirmPassword" type="password" required minLength={12} maxLength={128} autoComplete="new-password" /></label>
+        <label>新密码<input name="newPassword" type="password" required minLength={8} maxLength={128} autoComplete="new-password" /><small>至少 8 个字符，建议使用不重复的长密码。</small></label>
+        <label>确认新密码<input name="confirmPassword" type="password" required minLength={8} maxLength={128} autoComplete="new-password" /></label>
         {error && <p className="inline-alert" role="alert">{error}</p>}
         <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose} disabled={pending}>取消</button><button className="primary-button" disabled={pending}>{pending ? "正在修改…" : "确认修改"}</button></div>
       </form>

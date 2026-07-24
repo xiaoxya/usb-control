@@ -17,6 +17,7 @@ export interface ManagedClient {
   policyState: string;
   policyVersion?: number;
   lastSeenAt?: string | null;
+  lastIp?: string | null;
 }
 
 interface ClientPolicyCardProps {
@@ -73,7 +74,7 @@ export function ClientPolicyCard({ client, onChange, onChangeWriteProtection, on
   return <article className="client-row" role="row">
     <div className="client-identity" role="cell">
       <span className="device-icon"><Desktop /></span>
-      <div><strong>{client.name}</strong><small>策略版本 {client.policyVersion ?? 1}</small></div>
+      <div><strong>{client.name}</strong><small>{client.lastIp ? `安装 IP：${client.lastIp}` : "安装 IP：等待客户端上报"}</small></div>
     </div>
     <div className="usb-control" role="cell">
       <div className="usb-control-line"><span>存储</span><button

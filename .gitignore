@@ -6,4 +6,4 @@ data/
 artifacts/
 bin/
 obj/
-
+.tools/

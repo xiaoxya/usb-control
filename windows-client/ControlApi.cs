@@ -20,8 +20,12 @@ public sealed class ControlApi(HttpClient http, IOptions<ClientOptions> options)
 
     public async Task ReportPolicyStatusAsync(string state, string? detail, CancellationToken cancellationToken)
     {
-        using var response = await http.PostAsJsonAsync(new Uri(new Uri(_options.ServerUrl), "/api/client/policy/status"),
-            new PolicyStatusRequest(_options.ClientId, _options.ApiKey, state, detail), cancellationToken);
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(new Uri(_options.ServerUrl), "/api/client/policy/status"))
+        {
+            Content = JsonContent.Create(new PolicyStatusRequest(_options.ClientId, _options.ApiKey, state, detail)),
+        };
+        AddClientHeaders(request);
+        using var response = await http.SendAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();
     }
 
@@ -71,6 +75,7 @@ public sealed class ControlApi(HttpClient http, IOptions<ClientOptions> options)
     {
         request.Headers.Add("x-client-id", _options.ClientId);
         request.Headers.Add("x-client-key", _options.ApiKey);
+        if (LocalNetworkAddress.TryGetIpv4Address(out var address)) request.Headers.Add("x-client-ip", address);
     }
 
     private sealed record PolicyStatusRequest(

@@ -1,5 +1,5 @@
 #define AppName "USB Control Client"
-#define AppVersion "1.4.4"
+#define AppVersion "1.4.12"
 #define ServiceName "UsbControlClient"
 #define PublishDir "..\artifacts\win-x64-self-contained"
 
@@ -19,11 +19,12 @@ OutputBaseFilename=UsbControl.Client.Setup-{#AppVersion}-win-x64
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\assets\usb-control-icon.ico
 UninstallDisplayIcon={app}\UsbControl.Client.exe
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
-VersionInfoVersion=1.4.4.0
+VersionInfoVersion=1.4.12.0
 VersionInfoCompany=USB Control
 VersionInfoDescription=USB Control Client Installer
 VersionInfoProductName={#AppName}
@@ -184,6 +185,14 @@ begin
     'Windows 服务已安装，但启动失败');
 end;
 
+procedure StartTray;
+var
+  ResultCode: Integer;
+begin
+  if not Exec(ServiceExecutablePath, '--tray', '', SW_SHOWNORMAL, ewNoWait, ResultCode) then
+    Log('Unable to start USB Control tray companion after installation.');
+end;
+
 procedure InitializeWizard;
 var
   AdjacentConfig: String;
@@ -234,6 +243,7 @@ begin
     ProtectConfiguration;
     ProtectTrayConfiguration;
     InstallOrUpdateService;
+    StartTray;
   end;
 end;
 
@@ -264,19 +274,20 @@ end;
 procedure WriteTrayConfiguration;
 var
   RawContent: AnsiString;
-  Content, ServerUrl, ClientId, RequestToken, TrayConfiguration: String;
+  Content, ServerUrl, ClientId, ClientName, RequestToken, TrayConfiguration: String;
 begin
   if not LoadStringFromFile(ExistingConfigPath, RawContent) then
     RaiseException('Unable to read client configuration for tray setup');
   Content := RawContent;
   ServerUrl := JsonStringValue(Content, 'ServerUrl');
   ClientId := JsonStringValue(Content, 'ClientId');
+  ClientName := JsonStringValue(Content, 'ClientName');
   RequestToken := JsonStringValue(Content, 'RequestToken');
   if (ServerUrl = '') or (ClientId = '') or (RequestToken = '') then
     RaiseException('appsettings.json is missing ServerUrl, ClientId, or RequestToken');
   ForceDirectories(ExtractFileDir(ExistingTrayConfigPath));
   TrayConfiguration := '{"ServerUrl":"' + ServerUrl + '","ClientId":"' + ClientId +
-    '","RequestToken":"' + RequestToken + '"}';
+    '","ClientName":"' + ClientName + '","RequestToken":"' + RequestToken + '"}';
   if not SaveStringToFile(ExistingTrayConfigPath, TrayConfiguration, False) then
     RaiseException('Unable to write tray configuration');
 end;
