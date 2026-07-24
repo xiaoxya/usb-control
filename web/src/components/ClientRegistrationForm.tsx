@@ -23,6 +23,7 @@ export function buildClientConfiguration(
     UsbControl: {
       ServerUrl: serverUrl.replace(/\/$/, ""),
       ClientId: client.clientId,
+      ClientName: client.name,
       ApiKey: client.apiKey,
       RequestToken: client.requestToken,
       PolicyPollSeconds: policyPollSeconds,

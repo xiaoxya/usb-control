@@ -7,10 +7,14 @@ namespace UsbControl.Client;
 public sealed class UsbControlTrayContext : ApplicationContext
 {
     private const string TraySettingsName = "tray-settings.json";
+    private static readonly Icon AppIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Shield;
     private readonly NotifyIcon _icon;
-    private readonly TraySettings? _settings;
+    private TraySettings? _settings;
     private readonly ToolStripMenuItem _requestItem;
+    private readonly System.Windows.Forms.Timer _approvalStatusTimer;
+    private string? _pendingRequestId;
     private bool _requestInProgress;
+    private bool _approvalStatusCheckInProgress;
 
     public UsbControlTrayContext()
     {
@@ -19,22 +23,17 @@ public sealed class UsbControlTrayContext : ApplicationContext
         _requestItem = new ToolStripMenuItem("申请临时 USB 写入");
         _requestItem.Click += async (_, _) => await RequestWriteAccessAsync();
         menu.Items.Add(_requestItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("退出", null, (_, _) => ExitThread());
+        _approvalStatusTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+        _approvalStatusTimer.Tick += async (_, _) => await CheckWriteRequestStatusAsync();
 
         _icon = new NotifyIcon
         {
-            Icon = SystemIcons.Shield,
+            Icon = AppIcon,
             Text = "USB Control",
             ContextMenuStrip = menu,
             Visible = true,
         };
         _icon.DoubleClick += async (_, _) => await RequestWriteAccessAsync();
-        if (_settings is null)
-        {
-            _requestItem.Enabled = false;
-            _icon.ShowBalloonTip(8000, "USB Control", "未找到有效的 tray-settings.json，无法提交 USB 写入申请。", ToolTipIcon.Warning);
-        }
     }
 
     private static TraySettings? LoadSettings()
@@ -62,8 +61,13 @@ public sealed class UsbControlTrayContext : ApplicationContext
 
     private async Task RequestWriteAccessAsync()
     {
-        var settings = _settings;
-        if (settings is null || _requestInProgress) return;
+        var settings = _settings ??= LoadSettings();
+        if (settings is null)
+        {
+            _icon.ShowBalloonTip(8000, "USB Control", "托盘配置正在初始化，请等待服务启动后重试。", ToolTipIcon.Info);
+            return;
+        }
+        if (_requestInProgress) return;
         _requestInProgress = true;
         _requestItem.Enabled = false;
         try
@@ -72,9 +76,28 @@ public sealed class UsbControlTrayContext : ApplicationContext
             using var response = await client.PostAsJsonAsync("api/client/write-requests", new
             {
                 clientId = settings.ClientId,
+                clientName = settings.ClientName,
                 requestToken = settings.RequestToken,
             });
-            response.EnsureSuccessStatusCode();
+            if (!response.IsSuccessStatusCode)
+            {
+                var detail = await response.Content.ReadAsStringAsync();
+                if (response.StatusCode == System.Net.HttpStatusCode.Conflict && detail.Contains("read-only control is not enabled", StringComparison.OrdinalIgnoreCase))
+                {
+                    _icon.ShowBalloonTip(10000, "USB Control", "申请条件未满足：请先在管理台开启此客户端的“只读”控制，待策略显示已同步后再申请写入。", ToolTipIcon.Warning);
+                    return;
+                }
+                if (response.StatusCode == System.Net.HttpStatusCode.Conflict && detail.Contains("already pending", StringComparison.OrdinalIgnoreCase))
+                {
+                    _icon.ShowBalloonTip(8000, "USB Control", "已有一项 USB 写入申请等待管理员审批，无需重复提交。", ToolTipIcon.Info);
+                    return;
+                }
+                throw new HttpRequestException($"USB 写入申请被服务器拒绝（{(int)response.StatusCode}）：{detail}");
+            }
+            var submitted = await response.Content.ReadFromJsonAsync<WriteRequestResponse>();
+            if (submitted is null || !Guid.TryParse(submitted.Id, out _)) throw new HttpRequestException("Server did not return a valid write request ID.");
+            _pendingRequestId = submitted.Id;
+            _approvalStatusTimer.Start();
             _icon.ShowBalloonTip(8000, "USB Control", "写入申请已提交，等待管理员批准。", ToolTipIcon.Info);
         }
         catch (Exception exception)
@@ -88,14 +111,56 @@ public sealed class UsbControlTrayContext : ApplicationContext
         }
     }
 
+    private async Task CheckWriteRequestStatusAsync()
+    {
+        var settings = _settings;
+        var requestId = _pendingRequestId;
+        if (settings is null || requestId is null || _approvalStatusCheckInProgress) return;
+        _approvalStatusCheckInProgress = true;
+        try
+        {
+            using var client = new HttpClient { BaseAddress = new Uri(settings.ServerUrl.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(15) };
+            var url = $"api/client/write-requests/{Uri.EscapeDataString(requestId)}/status?clientId={Uri.EscapeDataString(settings.ClientId)}&requestToken={Uri.EscapeDataString(settings.RequestToken)}";
+            using var response = await client.GetAsync(url);
+            if (!response.IsSuccessStatusCode) return;
+            var status = await response.Content.ReadFromJsonAsync<WriteRequestStatus>();
+            if (status is null || status.State is "pending_approval" or "queued" or "running") return;
+
+            _approvalStatusTimer.Stop();
+            _pendingRequestId = null;
+            if (status.State == "succeeded")
+            {
+                _icon.ShowBalloonTip(10000, "USB Control", "USB 写入申请已获批准，临时写入权限已启用，有效期 10 分钟。", ToolTipIcon.Info);
+                return;
+            }
+            if (status.State == "rejected")
+            {
+                _icon.ShowBalloonTip(10000, "USB Control", $"USB 写入申请被拒绝。{status.Detail ?? ""}", ToolTipIcon.Warning);
+                return;
+            }
+            _icon.ShowBalloonTip(10000, "USB Control", $"USB 写入申请未能完成。{status.Detail ?? "请联系管理员。"}", ToolTipIcon.Error);
+        }
+        catch
+        {
+            // Keep polling until the server can be reached or a terminal state is returned.
+        }
+        finally
+        {
+            _approvalStatusCheckInProgress = false;
+        }
+    }
+
     protected override void ExitThreadCore()
     {
         _icon.Visible = false;
+        _approvalStatusTimer.Dispose();
         _icon.Dispose();
         base.ExitThreadCore();
     }
 
-    private sealed record TraySettings(string ServerUrl, string ClientId, string RequestToken);
+    private sealed record TraySettings(string ServerUrl, string ClientId, string RequestToken, string? ClientName = null);
+    private sealed record WriteRequestResponse(string Id, string State);
+    private sealed record WriteRequestStatus(string State, string? Detail);
 }
 
 internal sealed class UsbCopyRequestForm : Form

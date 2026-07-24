@@ -17,7 +17,7 @@ export function CopyApprovalPanel({ approvals, pendingId, onApprove, onReject }:
     {approvals.length ? <div className="approval-list">{approvals.map((approval) => <article className="approval-row" key={approval.id}>
       <span className="approval-icon"><Copy weight="fill" /></span>
       <div className="approval-main">
-        <strong>{approval.clientName}</strong>
+        <strong>客户端：{approval.clientName}</strong>
         {approval.kind === "usb_write_access" ? <span>申请临时 USB 写入权限</span> : <><code title={approval.sourcePath ?? ""}>{approval.sourcePath}</code><span>复制到</span><code title={approval.destinationPath ?? ""}>{approval.destinationPath}</code></>}
         <small>{new Date(approval.createdAt).toLocaleString("zh-CN")}</small>
       </div>

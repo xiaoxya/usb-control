@@ -1,4 +1,5 @@
 using Microsoft.Win32;
+using System.Diagnostics;
 
 namespace UsbControl.Client;
 
@@ -28,7 +29,12 @@ public sealed class UsbStoragePolicyService(UsbVolumeDiscovery volumes, ILogger<
                 return new PolicyApplyResult("disabled", null);
             }
             SetUsbStorStartValue(3); // Manual start: Windows can enumerate USB storage again.
-            if (!HasTemporaryWriteAccess()) SetWriteProtection(writeProtected);
+            if (!HasTemporaryWriteAccess())
+            {
+                SetWriteProtection(writeProtected);
+                if (!RestartMountedUsbStorageDevices())
+                    return new PolicyApplyResult("enabled", "策略已应用；已插入的 USB 存储设备无法自动刷新，请重新插入后生效。");
+            }
             return new PolicyApplyResult("enabled", null);
         }
         catch (Exception exception)
@@ -43,8 +49,12 @@ public sealed class UsbStoragePolicyService(UsbVolumeDiscovery volumes, ILogger<
         try
         {
             SetWriteProtection(false);
+            var refreshed = RestartMountedUsbStorageDevices();
             _temporaryWriteAccessUntil = DateTimeOffset.UtcNow.Add(duration);
-            return new PolicyApplyResult("enabled", $"USB 写入已临时开放 {Math.Ceiling(duration.TotalMinutes)} 分钟。");
+            var detail = refreshed
+                ? $"USB 写入已临时开放 {Math.Ceiling(duration.TotalMinutes)} 分钟，已刷新已插入的 USB 存储设备。"
+                : $"USB 写入已临时开放 {Math.Ceiling(duration.TotalMinutes)} 分钟；USB 存储设备无法自动刷新，请重新插入后生效。";
+            return new PolicyApplyResult("enabled", detail);
         }
         catch (Exception exception)
         {
@@ -57,6 +67,7 @@ public sealed class UsbStoragePolicyService(UsbVolumeDiscovery volumes, ILogger<
     {
         if (!storageEnabled || !writeProtected || _temporaryWriteAccessUntil is null || _temporaryWriteAccessUntil > DateTimeOffset.UtcNow) return false;
         SetWriteProtection(true);
+        RestartMountedUsbStorageDevices();
         _temporaryWriteAccessUntil = null;
         logger.LogInformation("Temporary USB write access expired; write protection was restored.");
         return true;
@@ -80,6 +91,34 @@ public sealed class UsbStoragePolicyService(UsbVolumeDiscovery volumes, ILogger<
             ?? throw new InvalidOperationException("USB removable-disk policy registry key could not be created.");
         if (blocked) key.SetValue("Deny_Write", 1, RegistryValueKind.DWord);
         else key.DeleteValue("Deny_Write", throwOnMissingValue: false);
+    }
+
+    private bool RestartMountedUsbStorageDevices()
+    {
+        var refreshed = true;
+        foreach (var instanceId in volumes.GetUsbStorageDeviceInstanceIds())
+        {
+            try
+            {
+                var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "pnputil.exe"))
+                {
+                    Arguments = $"/restart-device \"{instanceId}\"",
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                };
+                using var process = Process.Start(startInfo)
+                    ?? throw new InvalidOperationException("Process could not be started.");
+                if (!process.WaitForExit(15_000) || process.ExitCode != 0)
+                    throw new InvalidOperationException("PnPUtil did not complete successfully.");
+                logger.LogInformation("Restarted USB storage device {InstanceId} after policy change.", instanceId);
+            }
+            catch (Exception exception)
+            {
+                refreshed = false;
+                logger.LogWarning(exception, "Unable to refresh USB storage device {InstanceId} after policy change.", instanceId);
+            }
+        }
+        return refreshed;
     }
 }
 

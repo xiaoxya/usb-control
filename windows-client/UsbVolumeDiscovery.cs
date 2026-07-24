@@ -32,6 +32,30 @@ public sealed class UsbVolumeDiscovery(ILogger<UsbVolumeDiscovery> logger)
         return volumeNames.OrderBy(name => name, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
+    public IReadOnlyList<string> GetUsbStorageDeviceInstanceIds()
+    {
+        var instanceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var searcher = new ManagementObjectSearcher(
+                "SELECT InterfaceType, PNPDeviceID FROM Win32_DiskDrive");
+            using var disks = searcher.Get();
+            foreach (ManagementObject disk in disks)
+            {
+                using (disk)
+                {
+                    if (IsUsbDisk(disk) && disk["PNPDeviceID"] is string deviceId && !string.IsNullOrWhiteSpace(deviceId))
+                        instanceIds.Add(deviceId);
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception, "Unable to query USB storage device instance IDs.");
+        }
+        return instanceIds.OrderBy(id => id, StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
     private static void AddRemovableVolumes(ISet<string> volumeNames)
     {
         foreach (var drive in DriveInfo.GetDrives())

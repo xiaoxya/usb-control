@@ -23,10 +23,12 @@ export function describeAuditEvent(event: AuditEvent) {
   if (event.eventType === "usb_copy_approved") return "已批准 USB 文件复制";
   if (event.eventType === "usb_copy_rejected") return "已拒绝 USB 文件复制";
   if (event.eventType === "usb_copy_completed") return event.payload.state === "succeeded" ? "USB 文件复制完成" : "USB 文件复制失败";
-  if (event.eventType === "usb_write_access_requested") return "用户申请临时 USB 写入";
+  if (event.eventType === "usb_write_access_requested") return `客户端 ${String(event.payload.clientName ?? "未知客户端")} 申请临时 USB 写入`;
   if (event.eventType === "usb_write_access_approved") return "已批准临时 USB 写入";
   if (event.eventType === "usb_write_access_rejected") return "已拒绝临时 USB 写入";
   if (event.eventType === "usb_write_access_granted") return event.payload.state === "succeeded" ? "客户端已临时开放 USB 写入" : "临时 USB 写入开放失败";
+  if (event.eventType === "user_created") return `创建用户：${String(event.payload.username ?? "未知用户")}`;
+  if (event.eventType === "user_updated") return `更新用户：${String(event.payload.username ?? "未知用户")}`;
   if (event.eventType === "usb_file_written") return `检测到 USB 文件写入：${String(event.payload.fileName ?? "未知文件")}`;
   if (event.eventType === "usb_device_inserted") return `检测到 USB 存储接入：${String(event.payload.deviceName ?? "未知设备")}`;
   if (event.eventType === "usb_device_removed") return `检测到 USB 存储拔出：${String(event.payload.deviceName ?? "未知设备")}`;

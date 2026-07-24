@@ -51,7 +51,7 @@ cp .env.example .env
 ```dotenv
 POSTGRES_PASSWORD=使用强随机密码
 JWT_SECRET=至少32字符的强随机密钥
-BOOTSTRAP_ADMIN_PASSWORD=至少12字符的初始管理员密码
+BOOTSTRAP_ADMIN_PASSWORD=至少8字符的初始管理员密码
 CORS_ORIGIN=http://localhost:8080
 COOKIE_SECURE=false
 ```

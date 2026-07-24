@@ -1,6 +1,7 @@
 export const schema = `
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 DO $$ BEGIN CREATE TYPE user_role AS ENUM ('admin', 'operator', 'approver'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+ALTER TYPE user_role ADD VALUE IF NOT EXISTS 'auditor';
 DO $$ BEGIN CREATE TYPE policy_state AS ENUM ('enabled', 'disabling', 'disabled', 'enable_failed', 'disable_pending_busy'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE task_kind AS ENUM ('inventory', 'read_file', 'write_file', 'usb_copy'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 ALTER TYPE task_kind ADD VALUE IF NOT EXISTS 'usb_copy';
@@ -12,6 +13,8 @@ CREATE TABLE IF NOT EXISTS users (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 1;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS active boolean NOT NULL DEFAULT true;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at timestamptz;
 CREATE TABLE IF NOT EXISTS clients (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text NOT NULL, api_key_hash text NOT NULL,
   request_token_hash text UNIQUE,
@@ -20,6 +23,7 @@ CREATE TABLE IF NOT EXISTS clients (
 );
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS request_token_hash text;
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS usb_write_protected boolean NOT NULL DEFAULT false;
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS last_ip inet;
 CREATE UNIQUE INDEX IF NOT EXISTS clients_request_token_hash_idx ON clients(request_token_hash) WHERE request_token_hash IS NOT NULL;
 CREATE TABLE IF NOT EXISTS enrollment_tokens (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), token_hash text UNIQUE NOT NULL, expires_at timestamptz NOT NULL,
@@ -44,6 +48,19 @@ CREATE TABLE IF NOT EXISTS audit_events (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), actor_user_id uuid REFERENCES users(id), client_id uuid REFERENCES clients(id),
   event_type text NOT NULL, payload jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE enrollment_tokens DROP CONSTRAINT IF EXISTS enrollment_tokens_created_by_fkey;
+ALTER TABLE enrollment_tokens ADD CONSTRAINT enrollment_tokens_created_by_fkey FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE client_uninstall_tokens DROP CONSTRAINT IF EXISTS client_uninstall_tokens_created_by_fkey;
+ALTER TABLE client_uninstall_tokens ADD CONSTRAINT client_uninstall_tokens_created_by_fkey FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE files DROP CONSTRAINT IF EXISTS files_uploaded_by_fkey;
+ALTER TABLE files ADD CONSTRAINT files_uploaded_by_fkey FOREIGN KEY (uploaded_by) REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE tasks ALTER COLUMN requested_by DROP NOT NULL;
+ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_requested_by_fkey;
+ALTER TABLE tasks ADD CONSTRAINT tasks_requested_by_fkey FOREIGN KEY (requested_by) REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_approved_by_fkey;
+ALTER TABLE tasks ADD CONSTRAINT tasks_approved_by_fkey FOREIGN KEY (approved_by) REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE audit_events DROP CONSTRAINT IF EXISTS audit_events_actor_user_id_fkey;
+ALTER TABLE audit_events ADD CONSTRAINT audit_events_actor_user_id_fkey FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS tasks_client_state_idx ON tasks(client_id, state);
 CREATE INDEX IF NOT EXISTS audit_created_at_idx ON audit_events(created_at);
 CREATE INDEX IF NOT EXISTS client_uninstall_tokens_lookup_idx ON client_uninstall_tokens(client_id, expires_at);
