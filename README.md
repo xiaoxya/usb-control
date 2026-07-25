@@ -153,6 +153,10 @@ dotnet build windows-client/UsbControl.Client.csproj -c Release
 
 生产部署、HTTPS、备份恢复、升级和故障排查见 [DEPLOYMENT.md](DEPLOYMENT.md)。
 
+## 使用手册
+
+面向管理员、审批员和客户端用户的日常操作说明见 [用户使用手册](docs/用户使用手册.md)。
+
 ## 许可证
 
 当前仓库尚未声明开源许可证。对外分发或开放贡献前，请先添加合适的 `LICENSE` 文件。

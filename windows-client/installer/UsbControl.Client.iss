@@ -1,5 +1,5 @@
 #define AppName "USB Control Client"
-#define AppVersion "1.4.12"
+#define AppVersion "1.4.14"
 #define ServiceName "UsbControlClient"
 #define PublishDir "..\artifacts\win-x64-self-contained"
 
@@ -24,7 +24,7 @@ UninstallDisplayIcon={app}\UsbControl.Client.exe
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
-VersionInfoVersion=1.4.12.0
+VersionInfoVersion=1.4.14.0
 VersionInfoCompany=USB Control
 VersionInfoDescription=USB Control Client Installer
 VersionInfoProductName={#AppName}

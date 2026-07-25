@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowsClockwise,
   CaretDown,
@@ -75,6 +75,7 @@ export function App() {
   const [successNotice, setSuccessNotice] = useState("");
   const [uninstallAuthorization, setUninstallAuthorization] = useState<{ clientName: string; token: string; expiresAt: string } | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const automaticRefreshInFlight = useRef(false);
 
   const refresh = useCallback(async (showRefreshing = true) => {
     if (!session) return;
@@ -271,12 +272,23 @@ export function App() {
   }, { healthy: 0, warning: 0, offline: 0, pending: 0 }), [clients]);
 
   useEffect(() => {
-    if (clientStats.pending === 0) return;
+    if (!session) return;
+    const refreshAutomatically = () => {
+      if (document.visibilityState !== "visible" || automaticRefreshInFlight.current) return;
+      automaticRefreshInFlight.current = true;
+      void refresh(false)
+        .catch((caught: Error) => setError(caught.message))
+        .finally(() => { automaticRefreshInFlight.current = false; });
+    };
     const timer = window.setInterval(() => {
-      void refresh(false).catch((caught: Error) => setError(caught.message));
-    }, 3_000);
-    return () => window.clearInterval(timer);
-  }, [clientStats.pending, refresh]);
+      refreshAutomatically();
+    }, clientStats.pending > 0 ? 3_000 : 10_000);
+    document.addEventListener("visibilitychange", refreshAutomatically);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshAutomatically);
+    };
+  }, [clientStats.pending, refresh, session]);
 
   const filteredClients = useMemo(() => {
     const normalizedQuery = query.trim().toLocaleLowerCase("zh-CN");
