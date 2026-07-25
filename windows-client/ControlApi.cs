@@ -7,6 +7,7 @@ namespace UsbControl.Client;
 public sealed class ControlApi(HttpClient http, IOptions<ClientOptions> options)
 {
     private readonly ClientOptions _options = options.Value;
+    private const int MaximumTaskDetailLength = 1000;
 
     public async Task<RemotePolicy> GetPolicyAsync(CancellationToken cancellationToken)
     {
@@ -42,7 +43,7 @@ public sealed class ControlApi(HttpClient http, IOptions<ClientOptions> options)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(new Uri(_options.ServerUrl), $"/api/client/tasks/{id}/complete"))
         {
-            Content = JsonContent.Create(new { state, errorMessage }),
+            Content = JsonContent.Create(new { state, errorMessage = LimitTaskDetail(errorMessage) }),
         };
         AddClientHeaders(request);
         using var response = await http.SendAsync(request, cancellationToken);
@@ -77,6 +78,10 @@ public sealed class ControlApi(HttpClient http, IOptions<ClientOptions> options)
         request.Headers.Add("x-client-key", _options.ApiKey);
         if (LocalNetworkAddress.TryGetIpv4Address(out var address)) request.Headers.Add("x-client-ip", address);
     }
+
+    private static string? LimitTaskDetail(string? detail) => detail is null || detail.Length <= MaximumTaskDetailLength
+        ? detail
+        : $"{detail[..(MaximumTaskDetailLength - 3)]}...";
 
     private sealed record PolicyStatusRequest(
         string ClientId,

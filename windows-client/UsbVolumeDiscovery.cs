@@ -19,7 +19,19 @@ public sealed class UsbVolumeDiscovery(ILogger<UsbVolumeDiscovery> logger)
                 using (disk)
                 {
                     if (!IsUsbDisk(disk)) continue;
-                    AddLogicalVolumes(disk, volumeNames);
+                    try
+                    {
+                        AddLogicalVolumes(disk, volumeNames);
+                    }
+                    catch (ManagementException exception)
+                    {
+                        logger.LogDebug(exception, "Unable to resolve logical volumes for USB storage device {DeviceId}; using removable-drive detection.", disk["PNPDeviceID"]);
+                    }
+                    catch (InvalidOperationException exception)
+                    {
+                        // WMI can invalidate a relationship object while a USB device is being enumerated.
+                        logger.LogDebug(exception, "USB storage device {DeviceId} changed during WMI volume discovery; using removable-drive detection.", disk["PNPDeviceID"]);
+                    }
                 }
             }
         }
