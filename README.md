@@ -24,6 +24,7 @@ USB Control 是一套面向 Windows 终端的 USB 大容量存储集中管理系
 | `web/` | React、Vite、Nginx | Web 管理台及 API 反向代理 |
 | `windows-client/` | .NET 8 Windows Worker Service | 执行 USBSTOR 策略、上报状态 |
 | `windows-client/installer/` | Inno Setup | 构建 EXE 安装程序和受控卸载程序 |
+| `windows-client-win7/` | .NET Framework 4.8 Windows Service | 独立维护的 Windows 7 x64 兼容客户端 |
 
 默认 Docker 网络关系：
 
@@ -118,6 +119,12 @@ windows-client/artifacts/installer/UsbControl.Client.Setup-1.4.4-win-x64.exe
 ```
 
 客户端构建、静默安装和受控卸载的更多说明见 [Windows 客户端文档](windows-client/README.md)。
+
+### Windows 7 x64 独立客户端
+
+`windows-client-win7/` 是与当前 .NET 8 客户端完全隔离的兼容版本：服务名为 `UsbControlClientWin7`，安装目录为 `USB Control Client Win7`，不会覆盖现有客户端。目标机器需为 Windows 7 SP1 x64 并预装 .NET Framework 4.8；它通过轮询同步策略，策略或写入审批变更后可能需要重新拔插已挂载的 U 盘。
+
+构建与使用说明见 [Windows 7 客户端文档](windows-client-win7/README.md)。
 
 ## 本地开发
 
