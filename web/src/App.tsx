@@ -29,6 +29,7 @@ import { roleLabel, UserManagementPanel } from "./components/UserManagementPanel
 import "./styles.css";
 
 type ClientFilter = "all" | ClientHealth;
+const clientPageSize = 10;
 
 const filterOptions: Array<{ value: ClientFilter; label: string }> = [
   { value: "all", label: "全部状态" },
@@ -64,6 +65,7 @@ export function App() {
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ClientFilter>("all");
+  const [clientPage, setClientPage] = useState(1);
   const [refreshing, setRefreshing] = useState(false);
   const [pendingClientId, setPendingClientId] = useState<string | null>(null);
   const [uninstallPendingClientId, setUninstallPendingClientId] = useState<string | null>(null);
@@ -299,6 +301,27 @@ export function App() {
     });
   }, [clients, filter, query]);
 
+  const clientPageCount = Math.max(1, Math.ceil(filteredClients.length / clientPageSize));
+  const visibleClientPages = useMemo(() => {
+    if (clientPageCount <= 5) return Array.from({ length: clientPageCount }, (_, index) => index + 1);
+    const start = Math.max(2, Math.min(clientPage - 1, clientPageCount - 3));
+    const end = Math.min(clientPageCount - 1, start + 2);
+    const pages: Array<number | null> = [1];
+    if (start > 2) pages.push(null);
+    for (let page = start; page <= end; page += 1) pages.push(page);
+    if (end < clientPageCount - 1) pages.push(null);
+    pages.push(clientPageCount);
+    return pages;
+  }, [clientPage, clientPageCount]);
+  const visibleClients = useMemo(() => {
+    const start = (clientPage - 1) * clientPageSize;
+    return filteredClients.slice(start, start + clientPageSize);
+  }, [clientPage, filteredClients]);
+
+  useEffect(() => {
+    if (clientPage > clientPageCount) setClientPage(clientPageCount);
+  }, [clientPage, clientPageCount]);
+
   const latestClient = useMemo(() => clients
     .filter((client) => client.lastSeenAt)
     .sort((a, b) => new Date(b.lastSeenAt!).getTime() - new Date(a.lastSeenAt!).getTime())[0], [clients]);
@@ -378,20 +401,20 @@ export function App() {
         <section className="client-panel" aria-labelledby="clients-title">
           <div className="section-heading"><div><h2 id="clients-title">客户端策略清单</h2><p>管理 Windows 设备的 USB 大容量存储访问</p></div><button className="secondary-button refresh-button" disabled={refreshing} onClick={() => void refresh().catch((caught: Error) => setError(caught.message))}><ArrowsClockwise className={refreshing ? "spin" : ""} />{refreshing ? "刷新中" : "刷新"}</button></div>
           <div className="table-toolbar">
-            <label className="search-field"><MagnifyingGlass /><span className="sr-only">搜索客户端</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索客户端名称" /></label>
-            <label className="filter-field"><span className="sr-only">筛选状态</span><select value={filter} onChange={(event) => setFilter(event.target.value as ClientFilter)}>{filterOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+            <label className="search-field"><MagnifyingGlass /><span className="sr-only">搜索客户端</span><input value={query} onChange={(event) => { setQuery(event.target.value); setClientPage(1); }} placeholder="搜索客户端名称" /></label>
+            <label className="filter-field"><span className="sr-only">筛选状态</span><select value={filter} onChange={(event) => { setFilter(event.target.value as ClientFilter); setClientPage(1); }}>{filterOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
           </div>
 
           <div className="client-table" role="table" aria-label="客户端 USB 策略">
             <div className="client-table-header" role="row"><span role="columnheader">客户端名称</span><span role="columnheader">USB 存储访问</span><span role="columnheader">策略状态</span><span role="columnheader">最后联机时间</span><span role="columnheader">操作</span></div>
             <div className="client-table-body" role="rowgroup">
-              {filteredClients.length ? filteredClients.map((client) => <ClientPolicyCard key={client.id} client={client} pending={pendingClientId === client.id} uninstallPending={uninstallPendingClientId === client.id} onChange={canChange ? changePolicy : () => setError("只有管理员可以修改策略")} onChangeWriteProtection={canChange ? changeWriteProtection : () => setError("只有管理员可以修改策略")} onAuthorizeUninstall={canChange ? authorizeUninstall : undefined} onRegenerateConfiguration={canChange ? regenerateClientConfiguration : undefined} onDelete={canChange ? deleteClient : undefined} />) : <div className="empty-state"><Desktop /><strong>{clients.length ? "没有符合条件的客户端" : "暂无已注册客户端"}</strong><p>{clients.length ? "调整搜索词或筛选条件后重试。" : "请使用右侧流程添加第一台 Windows 客户端。"}</p></div>}
+              {filteredClients.length ? visibleClients.map((client) => <ClientPolicyCard key={client.id} client={client} pending={pendingClientId === client.id} uninstallPending={uninstallPendingClientId === client.id} onChange={canChange ? changePolicy : () => setError("只有管理员可以修改策略")} onChangeWriteProtection={canChange ? changeWriteProtection : () => setError("只有管理员可以修改策略")} onAuthorizeUninstall={canChange ? authorizeUninstall : undefined} onRegenerateConfiguration={canChange ? regenerateClientConfiguration : undefined} onDelete={canChange ? deleteClient : undefined} />) : <div className="empty-state"><Desktop /><strong>{clients.length ? "没有符合条件的客户端" : "暂无已注册客户端"}</strong><p>{clients.length ? "调整搜索词或筛选条件后重试。" : "请使用右侧流程添加第一台 Windows 客户端。"}</p></div>}
             </div>
-            <div className="table-footer"><span>共 {filteredClients.length} 条</span><div className="pagination"><button disabled aria-label="上一页">‹</button><button className="current-page">1</button><button disabled aria-label="下一页">›</button></div><span>10 条/页</span></div>
+            <div className="table-footer"><span>共 {filteredClients.length} 条</span><div className="pagination" aria-label="客户端列表分页"><button type="button" disabled={clientPage <= 1} onClick={() => setClientPage((page) => page - 1)} aria-label="上一页">‹</button>{visibleClientPages.map((page, index) => page === null ? <span className="pagination-ellipsis" key={`ellipsis-${index}`} aria-hidden="true">…</span> : <button type="button" key={page} className={page === clientPage ? "current-page" : ""} aria-current={page === clientPage ? "page" : undefined} aria-label={`第 ${page} 页（共 ${clientPageCount} 页）`} onClick={() => setClientPage(page)}>{page}</button>)}<button type="button" disabled={clientPage >= clientPageCount} onClick={() => setClientPage((page) => page + 1)} aria-label="下一页">›</button></div><span>{clientPageSize} 条/页</span></div>
           </div>
 
           {clientStats.pending > 0 && <div className="sync-callout"><Clock weight="fill" /><div><strong>{clientStats.pending} 台客户端正在同步策略</strong><p>通常需要 5–10 秒；如持续显示同步中，请检查客户端服务是否正在运行。</p></div></div>}
-          {clientStats.warning > 0 && <div className="anomaly-callout"><WarningCircle weight="fill" /><div><strong>发现 {clientStats.warning} 台异常客户端</strong><p>策略未能完成同步，请检查设备连接和 Windows 客户端服务。</p><button type="button" className="text-button" onClick={() => setFilter("warning")}>查看异常客户端</button></div></div>}
+          {clientStats.warning > 0 && <div className="anomaly-callout"><WarningCircle weight="fill" /><div><strong>发现 {clientStats.warning} 台异常客户端</strong><p>策略未能完成同步，请检查设备连接和 Windows 客户端服务。</p><button type="button" className="text-button" onClick={() => { setFilter("warning"); setClientPage(1); }}>查看异常客户端</button></div></div>}
         </section>
 
         {canChange ? <ClientRegistrationForm defaultServerUrl={defaultServerUrl} onRegister={registerClient} /> : <aside className="registration-panel readonly-panel"><ShieldCheck weight="fill" /><h2>只读访问</h2><p>当前角色可以查看客户端策略，但只有管理员可以注册客户端或修改策略。</p></aside>}
